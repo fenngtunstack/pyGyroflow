@@ -658,6 +658,43 @@ class LensProfile:
     #  Display helpers                                                        #
     # --------------------------------------------------------------------- #
 
+    def get_name(self) -> str:
+        """``lens_profile.rs:169-171``: the canonical profile name —
+        brand_model_lens_setting_size_aspect_WxH-fps."""
+        setting = self.camera_setting if self.camera_setting else self.note
+        return (
+            f"{self.camera_brand}_{self.camera_model}_{self.lens_model}_"
+            f"{setting}_{self.get_size_str()}_"
+            f"{self.get_aspect_ratio().replace(':', 'by')}_"
+            f"{self.calib_dimension['w']}x{self.calib_dimension['h']}-"
+            f"{self.fps:.2f}fps"
+        )
+
+    def safe_filename(self) -> str:
+        """``controller.rs:1837-1840``: get_name() made filesystem-safe —
+        ``: | *`` become underscores, ``< " > / \\`` are dropped."""
+        name = self.get_name()
+        for ch in (":", "|", "*"):
+            name = name.replace(ch, "_")
+        for ch in ('<', '"', ">", "/", "\\"):
+            name = name.replace(ch, "")
+        return name
+
+    def get_json(self) -> str:
+        """Pretty-serialised profile, ``lens_profile.rs:164``."""
+        import json
+
+        return json.dumps(self.get_json_value(), indent=4)
+
+    def save_to_file(self, url: str) -> str:
+        """``lens_profile.rs:221-227``: write the profile JSON, return what
+        was written. The caller owns the path (upstream's UI picks it via
+        a file dialog; the database insert flow is C-17's separate path)."""
+        payload = self.get_json()
+        with open(url, "w", encoding="utf-8") as f:
+            f.write(payload)
+        return payload
+
     def get_aspect_ratio(self) -> str:
         """Return a human-readable aspect ratio string (e.g. ``"16:9"``)."""
         w = self.calib_dimension["w"]

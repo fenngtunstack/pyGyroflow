@@ -2236,22 +2236,28 @@ class StabilizationManager:
 
             return cpu_undistort(frame_data, transform, interpolation=interp_index)
 
-        proc.process_frames(
-            stabilize_frame, ranges_ms=ranges_ms, speed=speed,
-            progress_callback=progress_callback,
-        )
+        # Hold a system/display sleep inhibitor for the heavy span (upstream
+        # rendering/mod.rs:208-210). Best-effort: headless machines without
+        # the platform mechanism just render without it.
+        from pygyroflow.rendering.keep_awake import inhibit
 
-        # Copy audio packets through the streams prepared before the video
-        # pass. Previously the output was always silent. The same ranges
-        # have to be applied or a trimmed render would carry the audio of
-        # the parts it dropped.
-        if options.get("audio", True):
-            try:
-                proc.copy_audio(ranges_ms=ranges_ms)
-            except Exception:
-                log.warning("Audio copy failed; output will be silent", exc_info=True)
+        with inhibit("Rendering video"):
+            proc.process_frames(
+                stabilize_frame, ranges_ms=ranges_ms, speed=speed,
+                progress_callback=progress_callback,
+            )
 
-        proc.close()
+            # Copy audio packets through the streams prepared before the video
+            # pass. Previously the output was always silent. The same ranges
+            # have to be applied or a trimmed render would carry the audio of
+            # the parts it dropped.
+            if options.get("audio", True):
+                try:
+                    proc.copy_audio(ranges_ms=ranges_ms)
+                except Exception:
+                    log.warning("Audio copy failed; output will be silent", exc_info=True)
+
+            proc.close()
 
     # ------------------------------------------------------------------
     # Parameter setters (mirroring Rust's StabilizationManager API)

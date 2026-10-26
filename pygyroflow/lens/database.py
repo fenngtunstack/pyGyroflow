@@ -288,6 +288,7 @@ class LensProfileDatabase:
         text: str,
         favorites: set[str] | None = None,
         aspect_ratio: float | None = None,
+        aspect_ratio_swapped: float | None = None,
         limit: int = 200,
     ) -> list[LensProfile]:
         """Search profiles by *text* with brand-alias support.
@@ -296,7 +297,8 @@ class LensProfileDatabase:
         name or author.  Results are sorted by priority:
         1. Favourited or preset profiles
         2. Aspect-ratio match
-        3. Alphabetical by display name
+        3. Swapped (portrait/landscape) aspect match
+        4. Alphabetical by display name
 
         Parameters
         ----------
@@ -315,8 +317,12 @@ class LensProfileDatabase:
         if not words:
             return []
 
-        # Compute aspect-ratio integer (ratio * 1000, matching Rust)
+        # Compute aspect-ratio integers (ratio * 1000, matching Rust)
         ar_int = round(aspect_ratio * 1000) if aspect_ratio is not None else 0
+        ar_swapped_int = (
+            round(aspect_ratio_swapped * 1000)
+            if aspect_ratio_swapped is not None else 0
+        )
 
         # Build candidate list: (display_name, key, profile, aspect_ratio_int)
         candidates: list[tuple[str, str, LensProfile, int]] = []
@@ -334,15 +340,47 @@ class LensProfileDatabase:
                 prof_ar = round((cw / hstretch) / (max(ch, 1) / vstretch) * 1000) if cw > 0 and ch > 0 else 0
                 candidates.append((display, key, prof, prof_ar))
 
-        # Sort by priority
+        # Sort by priority (lens_profile_database.rs:322-343): preset/favorite,
+        # then exact aspect, then swapped-aspect, then name.
         def _sort_key(item: tuple[str, str, LensProfile, int]) -> tuple:
             display, key, prof, prof_ar = item
             is_priority = key.endswith(".gyroflow") or (prof.checksum in favorites if prof.checksum else False)
             ar_match = prof_ar != 0 and ar_int == prof_ar
-            return (0 if is_priority else 1, 0 if ar_match else 1, display.lower())
+            ar_swapped_match = prof_ar != 0 and ar_swapped_int == prof_ar
+            return (
+                0 if is_priority else 1,
+                0 if ar_match else 1,
+                0 if ar_swapped_match else 1,
+                display.lower(),
+            )
 
         candidates.sort(key=_sort_key)
         return [prof for _d, _k, prof, _ar in candidates[:limit]]
+
+    def set_profile_ratings(self, json_str: str) -> None:
+        """Apply community ratings, ``lens_profile_database.rs:346-366``.
+
+        *json_str* maps profile checksum -> ``[good, bad, final_rating]``;
+        only the final rating is consumed. Profiles whose checksum has no
+        entry get their rating cleared (upstream assigns
+        ``final_ratings.get(crc)``, not a conditional overwrite). Bad JSON
+        is ignored silently, exactly like upstream's ``if let Ok``.
+        """
+        import json
+
+        try:
+            data = json.loads(json_str)
+        except ValueError:
+            return
+        if not isinstance(data, dict):
+            return
+        ratings: dict[str, float] = {}
+        for crc, arr in data.items():
+            if isinstance(arr, list) and len(arr) == 3 and isinstance(arr[2], (int, float)):
+                ratings[crc] = float(arr[2])
+        for _key, prof in self.profiles:
+            if prof.checksum:
+                prof.rating = ratings.get(prof.checksum)
 
     @property
     def version(self) -> int:

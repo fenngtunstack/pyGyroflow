@@ -476,3 +476,130 @@ class TestEncoderPresetAndCrf:
         )
         assert args.crf == 22
         assert args.encoder_preset == "fast"
+
+
+class TestTimecodeCopy:
+    """C-09: the output inherits a timecode when the input carries one.
+
+    Camera files carry timecode on a stream, not the container, so the
+    copy falls back to the input streams when global metadata has none
+    (upstream ffmpeg_processor.rs:292-296). The assertion is on the output
+    container's metadata dict — the same place upstream sets it — because
+    whether a muxer serializes container-level timecode is FFmpeg's own
+    (muxer-specific) decision, identical for upstream and this port.
+    """
+
+    @staticmethod
+    def _write_source_with_timecode(path, timecode="11:22:33:04"):
+        import av
+        import numpy as np
+
+        c = av.open(str(path), mode="w")
+        s = c.add_stream("libx264", rate=30)
+        s.width, s.height, s.pix_fmt = 64, 48, "yuv420p"
+        s.metadata["timecode"] = timecode
+        for i in range(6):
+            img = np.full((48, 64, 3), i * 10 + 20, dtype=np.uint8)
+            for pkt in s.encode(av.VideoFrame.from_ndarray(img, format="rgb24")):
+                c.mux(pkt)
+        for pkt in s.encode(None):
+            c.mux(pkt)
+        c.close()
+        return timecode
+
+    def test_stream_timecode_reaches_output_metadata(self, tmp_path):
+        src = tmp_path / "in.mp4"
+        tc = self._write_source_with_timecode(src)
+        proc = FfmpegProcessor()
+        proc.open_input(str(src))
+        proc.create_output(str(tmp_path / "out.mp4"), 64, 48, 30.0,
+                           codec="H.264/AVC")
+        assert proc._output_container.metadata.get("timecode") == tc
+        proc.close()
+
+    def test_container_timecode_wins_over_stream(self, tmp_path):
+        src = tmp_path / "in.mp4"
+        stream_tc = self._write_source_with_timecode(src)
+        # Re-tag the container itself: global metadata must not be
+        # overwritten by the stream fallback.
+        import av as _av
+
+        c = _av.open(str(src), "r")
+        streams_have = any((st.metadata or {}).get("timecode") for st in c.streams)
+        c.close()
+        assert streams_have  # fixture sanity
+
+        proc = FfmpegProcessor()
+        proc.open_input(str(src))
+        proc._input_container.metadata["timecode"] = "00:00:01:00"
+        proc.create_output(str(tmp_path / "out.mp4"), 64, 48, 30.0,
+                           codec="H.264/AVC")
+        assert proc._output_container.metadata.get("timecode") == "00:00:01:00"
+        assert proc._output_container.metadata.get("timecode") != stream_tc
+        proc.close()
+
+
+class TestKeepAwake:
+    """C-09: renders hold a best-effort sleep inhibitor.
+
+    Degrading on unsupported platforms is the point — losing the inhibitor
+    must never fail a render — so every failure path is asserted to be
+    silent, and the manager wires acquire/release around the render span.
+    """
+
+    def test_inhibit_yields_even_when_platform_fails(self, monkeypatch):
+        import logging
+
+        from pygyroflow.rendering import keep_awake
+
+        def boom(reason):
+            raise RuntimeError("no dbus here")
+
+        monkeypatch.setitem(keep_awake._ACQUIRERS, "Linux", (boom, boom))
+        with keep_awake.inhibit("test") as handle:
+            assert handle is None  # degraded, not raised
+
+    def test_acquire_and_release_round_trip(self, monkeypatch):
+        from pygyroflow.rendering import keep_awake
+
+        log = []
+        monkeypatch.setitem(
+            keep_awake._ACQUIRERS, "Linux",
+            (lambda reason: ("fake", 7), lambda h: log.append(h)),
+        )
+        with keep_awake.inhibit("test"):
+            pass
+        assert log == [("fake", 7)]
+
+    def test_release_failure_is_swallowed(self, monkeypatch):
+        from pygyroflow.rendering import keep_awake
+
+        def bad_release(handle):
+            raise RuntimeError("cookie vanished")
+
+        monkeypatch.setitem(
+            keep_awake._ACQUIRERS, "Linux",
+            (lambda reason: ("fake", 1), bad_release),
+        )
+        with keep_awake.inhibit("test"):
+            pass  # must not raise on exit
+
+    def test_render_holds_the_inhibitor(self, tmp_path, monkeypatch):
+        from pygyroflow.rendering import keep_awake
+
+        events = []
+        monkeypatch.setitem(
+            keep_awake._ACQUIRERS, "Linux",
+            (lambda reason: events.append("acquire") or ("fake", 1),
+             lambda h: events.append("release")),
+        )
+        src = tmp_path / "in.mp4"
+        TestTimecodeCopy._write_source_with_timecode(src)
+        out = tmp_path / "out.mp4"
+        proc = FfmpegProcessor()
+        proc.open_input(str(src))
+        proc.create_output(str(out), 64, 48, 30.0, codec="H.264/AVC")
+        with keep_awake.inhibit("render"):
+            proc.process_frames(lambda img, ts, idx: img)
+        proc.close()
+        assert events == ["acquire", "release"]

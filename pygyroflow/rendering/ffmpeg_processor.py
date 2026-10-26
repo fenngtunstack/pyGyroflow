@@ -446,6 +446,18 @@ class FfmpegProcessor(VideoProcessor):
                         self._output_container.metadata[key] = value
             except Exception:
                 log.debug("Could not copy container metadata", exc_info=True)
+            # Timecode lives on a stream, not the container, for most
+            # camera files: fall back to the first stream that carries one
+            # when global metadata doesn't (upstream ffmpeg_processor.rs:292-296).
+            try:
+                if not self._output_container.metadata.get("timecode"):
+                    for stream in self._input_container.streams:
+                        tc = (stream.metadata or {}).get("timecode")
+                        if tc:
+                            self._output_container.metadata["timecode"] = tc
+                            break
+            except Exception:
+                log.debug("Could not copy stream timecode", exc_info=True)
         # Encoder speed/quality knobs: preset passthrough and CRF rate
         # control, dropped with a warning on encoders that have no such
         # private option (avcodec_open2 would reject the whole open).
