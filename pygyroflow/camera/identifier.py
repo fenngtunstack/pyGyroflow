@@ -231,51 +231,66 @@ def _get_tag(
 
 
 def _extract_gopro(obj: CameraIdentifier, samples: list[dict[str, Any]]) -> None:
-    """Extract GoPro-specific fields: EIS status, FOV mode."""
-    # EIS (tag 0x45495341 = "EISA")
-    eisa = _get_tag(samples, "Default", "EISA")
-    if eisa is not None:
-        eisa_str = str(eisa)
-        if eisa_str != "N/A":
-            obj.additional = f"EIS-{eisa_str}" if eisa_str in ("Y", "N") else eisa_str
+    """Extract GoPro-specific fields: EIS status, FOV mode.
 
-    # EIS extension (tag 0x45495345 = "EISE")
-    if not obj.additional:
-        eise = _get_tag(samples, "Default", "EISE")
-        if eise is not None:
-            obj.additional = f"EIS-{eise}"
+    Upstream (camera_identifier.rs:52-99) scans only up to the FIRST sample
+    carrying a Default group and reads every tag from that one sample —
+    later samples never contribute, even when earlier tags were missing.
+    """
+    for sample in samples:
+        tag_map = sample.get("tag_map")
+        if not tag_map:
+            continue
+        group = tag_map.get("Default")
+        if not group:
+            continue
 
-    if obj.additional == "EIS-N":
-        obj.additional = "NO-EIS"
+        # EIS (tag 0x45495341 = "EISA")
+        eisa = group.get("EISA")
+        if eisa is not None:
+            eisa_str = str(eisa)
+            if eisa_str != "N/A":
+                obj.additional = f"EIS-{eisa_str}" if eisa_str in ("Y", "N") else eisa_str
 
-    # Video FOV (tag 0x56464f56 = "VFOV")
-    vfov = _get_tag(samples, "Default", "VFOV")
-    if vfov is not None:
-        fov_map = {
-            "X": "Max",
-            "W": "Wide",
-            "S": "Super",
-            "H": "Hyper",
-            "L": "Linear",
-            "N": "Narrow",
-            "M": "Medium",
-        }
-        vfov_str = str(vfov)
-        obj.lens_info = fov_map.get(vfov_str, vfov_str)
+        # EIS extension (tag 0x45495345 = "EISE")
+        if not obj.additional:
+            eise = group.get("EISE")
+            if eise is not None:
+                obj.additional = f"EIS-{eise}"
 
-    # Zoom FOV (tag 0x5a464f56 = "ZFOV") — overrides Linear -> Narrow if < 80
-    zfov = _get_tag(samples, "Default", "ZFOV")
-    if zfov is not None:
-        try:
-            if obj.lens_info == "Linear" and float(zfov) < 80.0:
-                obj.lens_info = "Narrow"
-        except (ValueError, TypeError):
-            pass
+        if obj.additional == "EIS-N":
+            obj.additional = "NO-EIS"
 
-    # Projection type (tag 0x50524a54 = "PRJT")
-    prjt = _get_tag(samples, "Default", "PRJT")
-    if prjt is not None and str(prjt) == "GPMW":
-        obj.lens_info = "Max Wide"
+        # Video FOV (tag 0x56464f56 = "VFOV")
+        vfov = group.get("VFOV")
+        if vfov is not None:
+            fov_map = {
+                "X": "Max",
+                "W": "Wide",
+                "S": "Super",
+                "H": "Hyper",
+                "L": "Linear",
+                "N": "Narrow",
+                "M": "Medium",
+            }
+            vfov_str = str(vfov)
+            obj.lens_info = fov_map.get(vfov_str, vfov_str)
+
+        # Zoom FOV (tag 0x5a464f56 = "ZFOV") — overrides Linear -> Narrow if < 80
+        zfov = group.get("ZFOV")
+        if zfov is not None:
+            try:
+                if obj.lens_info == "Linear" and float(zfov) < 80.0:
+                    obj.lens_info = "Narrow"
+            except (ValueError, TypeError):
+                pass
+
+        # Projection type (tag 0x50524a54 = "PRJT")
+        prjt = group.get("PRJT")
+        if prjt is not None and str(prjt) == "GPMW":
+            obj.lens_info = "Max Wide"
+
+        break
 
 
 def _format_focal_length_mm(value: float) -> str:
@@ -335,9 +350,19 @@ def _sony_distortion_hash(ld: dict[str, Any]) -> str:
 
 
 def _extract_sony(obj: CameraIdentifier, samples: list[dict[str, Any]]) -> None:
-    """Extract Sony-specific fields: focal length, lens name, distortion hash."""
+    """Extract Sony-specific fields: focal length, lens name, distortion hash.
+
+    Upstream (camera_identifier.rs:101-140) reads ONLY ``samples[0]`` — no
+    scanning, later samples are never consulted even when the first sample
+    carries no Lens group at all.
+    """
+    if not samples:
+        return
+    tag_map = samples[0].get("tag_map") or {}
+
     # Focal length from Lens group
-    fl = _get_tag(samples, "Lens", "FocalLength")
+    lens_group = tag_map.get("Lens") or {}
+    fl = lens_group.get("FocalLength")
     if fl is not None:
         try:
             fl_val = float(fl)
@@ -347,22 +372,52 @@ def _extract_sony(obj: CameraIdentifier, samples: list[dict[str, Any]]) -> None:
             pass
 
     # Lens display name
-    dn = _get_tag(samples, "Lens", "DisplayName")
+    dn = lens_group.get("DisplayName")
     if dn is not None:
         obj.lens_model = str(dn)
 
     # Lens distortion hash — only if lens_info still empty
     if not obj.lens_info:
-        ld = _get_tag(samples, "LensDistortion", "Data")
+        ld_group = tag_map.get("LensDistortion") or {}
+        ld = ld_group.get("Data")
         if ld is not None and isinstance(ld, dict):
             if "focal_length_nm" in ld:
                 obj.lens_info = _sony_distortion_hash(ld)
 
 
 def _extract_insta360(obj: CameraIdentifier, samples: list[dict[str, Any]]) -> None:
-    """Extract Insta360-specific fields: FOV type, FlowState."""
-    meta = _get_tag(samples, "Default", "Metadata")
-    if meta is None or not isinstance(meta, dict):
+    """Extract Insta360-specific fields: FOV type, FlowState.
+
+    Upstream (camera_identifier.rs:142-168): first sample with a Default
+    group, then break.
+    """
+    for sample in samples:
+        tag_map = sample.get("tag_map")
+        if not tag_map:
+            continue
+        group = tag_map.get("Default")
+        if not group:
+            continue
+        meta = group.get("Metadata")
+        if meta is None or not isinstance(meta, dict):
+            return
+
+        fov_type = meta.get("fov_type")
+        if fov_type is not None:
+            obj.lens_info = str(fov_type).replace("FovType", "")
+
+        fov = meta.get("fov")
+        if fov is not None:
+            try:
+                fov_val = float(fov)
+                if fov_val > 0.0:
+                    obj.lens_info = f"{obj.lens_info} {fov_val:.0f}".strip()
+            except (ValueError, TypeError):
+                pass
+
+        flowstate = meta.get("is_flowstate_online")
+        if flowstate is not None:
+            obj.additional = "EIS" if bool(flowstate) else "NO-EIS"
         return
 
     fov_type = meta.get("fov_type")
@@ -395,6 +450,7 @@ def _extract_generic(
     focal_length, lens_type, resolution_format_name.
     """
     lens_info_found = False
+    try_again = False
 
     for sample in samples:
         tag_map = sample.get("tag_map")
@@ -444,10 +500,15 @@ def _extract_generic(
             if "resolution_format_name" in meta:
                 obj.camera_setting = str(meta["resolution_format_name"])
 
-        # If we found lens_info, stop; otherwise try next sample
+        # Upstream (camera_identifier.rs:170-193): process the first sample,
+        # and only grant ONE more sample when lens_info is still empty —
+        # then stop regardless.
         if obj.lens_info:
             lens_info_found = True
             break
+        if try_again:
+            break
+        try_again = True
 
     # Last resort: check raw_metadata flat dict
     if not lens_info_found and raw_metadata:

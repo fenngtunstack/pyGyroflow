@@ -150,3 +150,62 @@ class TestSonyExtractionUsesTheHash:
         info = self._identify(samples).lens_info
         assert info != RUST_CRC
         assert "24" in info
+
+
+class TestScanSemantics:
+    """D-24: brand extractors read a bounded prefix of samples.
+
+    Upstream camera_identifier.rs: GoPro/Insta360 stop at the FIRST sample
+    carrying a Default group; Sony reads samples[0] only; the generic
+    branch grants at most one extra sample. Scanning all samples per tag
+    used to pick up values upstream never sees.
+    """
+
+    @staticmethod
+    def _identify(brand, samples):
+        from pygyroflow.camera.identifier import CameraIdentifier
+
+        return CameraIdentifier.from_metadata(brand=brand, samples=samples)
+
+    def test_gopro_reads_only_first_default_sample(self):
+        samples = [
+            {"tag_map": {"Default": {"VFOV": "W"}}},
+            {"tag_map": {"Default": {"VFOV": "N", "EISA": "Y"}}},
+        ]
+        ident = self._identify("GoPro", samples)
+        assert ident.lens_info == "Wide"
+        assert ident.additional == ""  # sample 1's EISA must never be read
+
+    def test_gopro_skips_samples_without_default(self):
+        samples = [
+            {"tag_map": {"Lens": {"Name": "unrelated"}}},
+            {"tag_map": {"Default": {"VFOV": "N"}}},
+        ]
+        assert self._identify("GoPro", samples).lens_info == "Narrow"
+
+    def test_sony_reads_first_sample_only(self):
+        samples = [
+            {"tag_map": {"Default": {"Metadata": {}}}},  # no Lens group
+            {"tag_map": {"Lens": {"FocalLength": 24.0}}},
+        ]
+        ident = self._identify("Sony", samples)
+        assert ident.lens_info == ""
+        assert ident.focal_length is None
+
+    def test_generic_grants_at_most_two_samples(self):
+        samples = [
+            {"tag_map": {}},  # no tag_map at all
+            {"tag_map": {"Lens": {"FocalLength": 24.0}}},
+            {"tag_map": {"Lens": {"FocalLength": 99.0}}},  # must never read
+        ]
+        ident = self._identify("Caddx", samples)
+        assert ident.lens_info == "24.00 mm"
+
+    def test_insta360_stops_at_first_default_sample(self):
+        samples = [
+            {"tag_map": {"Default": {"Metadata": {"fov_type": "FovTypeNormal"}}}},
+            {"tag_map": {"Default": {"Metadata": {"is_flowstate_online": True}}}},
+        ]
+        ident = self._identify("Insta360", samples)
+        assert ident.lens_info == "Normal"
+        assert ident.additional == ""  # sample 1's FlowState must not land
