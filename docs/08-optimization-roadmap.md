@@ -100,14 +100,16 @@
 
 ## P4 — 覆盖面与产品化（按需排期）
 
-- **P4-1 镜头库数据** [x]（2026-08-15 完成）: 官方 `profiles.cbor.gz`（9811 档案）入包 `pygyroflow/resources/camera_presets/`，database.py 加包内候选路径（加载 12409 含展开）；GoPro MINF 机型提取 + `_try_auto_load_lens_profile`（品牌守卫 + 宽高比优先）实测自动命中 HERO12 4k 8:7 Wide（帧级 1.11×→1.22×）；DJI 内嵌档案优先不受影响；229 测试过。
-- **P4-2 telemetry 格式扩展**: 仅 GoPro GPMF + DJI（`parser.py:47-51` 只认 .mp4/.mov + gpmd/djmd）。上游 telemetry-parser 支持 20+ 种；Sony/Insta360/Betaflight/Runcam 全缺，外部日志文件无入口。
-- **P4-3 keyframes 接入渲染**: `frame_transform.py:260-267` 把 video_rotation/fov_scale/zoom center 等在函数开头读成常量，逐帧动画全部失效；keyframes/manager.py 模块本身完整。
-- **P4-4 horizon gravity 数据流**: `horizon.py:274` gravity 分支不可达（manager 不传 grav/use_grav）；`use_gravity_vectors` 无人消费。
-- **P4-5 smoothing 缺 forward.rs**: 上游五种平滑算法（default/plain/fixed/forward/none），Python 缺 forward 前向预测。
-- **P4-6 GUI 可用化**: VideoWidget.set_frame 就绪只差解码循环；导出在 UI 线程同步跑会冻结；Max zoom/Sync offset 等滑条未连信号；Auto Sync 空壳（与 P1-2 联动）。
-- **P4-7 相机自动识别**: `_try_auto_load_lens_profile` 显式 no-op。
-- **P4-8 GPMF 镜头信息提取**: FileMetadata.lens_profile 对 GoPro 恒为空。
+> 2026-10-26 状态复核：下列多项在 8-9 月批次已落地但清单未回写，本次逐项对照代码刷新。剩余开放项只有 P4-2 的外部日志格式与 P4-6 的 GUI 收尾。
+
+- **P4-1 镜头库数据** [x]（2026-08-15 完成）: 官方 `profiles.cbor.gz`（9811 档案）入包 `pygyroflow/resources/camera_presets/`，database.py 加包内候选路径（加载 12409 含展开）；GoPro MINF 机型提取 + `_try_auto_load_lens_profile`（品牌守卫 + 宽高比优先）实测自动命中 HERO12 4k 8:7 Wide（帧级 1.11×→1.22×）；DJI 内嵌档案优先不受影响。
+- **P4-2 telemetry 格式扩展** [部分]: 嵌入式 GoPro GPMF / DJI protobuf / **Sony RTMD / Insta360** 检测与解析已落地（parser.py 分派链 + D-01 的 Sony `0x8005` 焦距链）；**外部日志入口已有 GCSV**（`gcsv.py`）与 gyroflow_proto。仍缺：Betaflight CSV / Runcam 等外部格式——每个都需要真实素材做交叉验证，无素材不立项。
+- **P4-3 keyframes 接入渲染** [x]（2026-08-15 批次③）: video_rotation/fov_scale/zoom center/feather/lens_correction 等逐帧查询接入 frame_transform（含 keyframes 管线接线修复与 2 个动画回归测试）。
+- **P4-4 horizon gravity 数据流** [x]（复核确认，2026-10-26）: manager 读 `use_gravity_vectors` → gyro_source 属性 + 校验和字段 → horizon lock 调用点 `lock.lock(grav=grav, use_grav=use_grav)`（manager.py:1176），horizon.py 重力向量插值分支可达。原清单说的"分支不可达"已过时。
+- **P4-5 smoothing 缺 forward.rs** [x]（不适用，2026-08-15 复核）: 上游 v1.6.3 无 forward 算法，五种为 default/plain/fixed/none + horizon，全部已移植。
+- **P4-6 GUI 可用化** [部分]（2026-08-15 批次⑧）: QThread 导出/AutoSync worker（不再冻结 UI）+ AutoSync 接真实 manager.synchronize + 时间轴 seek 帧预览已落地。仍缺：VideoWidget 解码循环、Max zoom/Sync offset 滑条信号接线、watch 模式。
+- **P4-7 相机自动识别** [x]（随 P4-1 落地）: `_try_auto_load_lens_profile` 实现 + 实测命中（原清单的"显式 no-op"是落地前状态）。
+- **P4-8 GPMF 镜头信息提取** [x]: DJI clip_meta 镜头档案提取（2026-08-15，focal/畸变系数/readout 与 tp-dump 真值精确一致）；GoPro MINF 机型提取（P4-1）；parser.py 另有 init_lens_profile / offset_v3 内联档案（2094-2114）与 GCSV lensprofile（gcsv.py:127）。
 
 ---
 
