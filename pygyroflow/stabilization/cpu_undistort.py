@@ -291,7 +291,13 @@ def cpu_undistort(
         Stabilized output frame, shape (output_H, output_W, C).
     """
     kp = transform.kernel_params
-    matrices = np.asarray(transform.matrices, dtype=np.float64)
+    raw_matrices = np.asarray(transform.matrices)
+    matrix_count = len(raw_matrices)
+    # Rolling shutter keeps the stack's float32 through the per-pixel gather
+    # below: casting to f64 made the gathered (H, W, 14) view ~929 MB per 4K
+    # frame — the main OOM driver on 8 GB machines. The single-matrix (global
+    # shutter) path stays f64, so its output remains byte-identical.
+    matrices = raw_matrices.astype(np.float64) if matrix_count <= 1 else raw_matrices
     model = model_from_name(transform.distortion_model_name)
 
     out_w = kp.output_width
@@ -347,7 +353,6 @@ def cpu_undistort(
     # trial-map every pixel with the center matrix, estimate each pixel's
     # source line, then gather that line's matrix per pixel (upstream
     # ``undistort_coord`` semantics).
-    matrix_count = len(matrices)
     horizontal = bool(kp.flags & _HORIZONTAL_RS_FLAG)
     # IBIS active flag from the small (N, 14) stack — checking the gathered
     # per-pixel array costs a full extra pass over ~100 MB.
@@ -364,9 +369,13 @@ def cpu_undistort(
             est = np.rint(trial_y)
             fallback = ys
         est = np.where(trial_valid, est, fallback)
-        idx_map = np.clip(est, 0, matrix_count - 1).astype(np.int64)
+        idx_map = np.clip(est, 0, matrix_count - 1).astype(np.int32)
 
-        m = matrices[idx_map]  # (H, W, 14) per-pixel matrix rows
+        # Gather only the columns in use — 9 for the plain matrix, 14 with
+        # IBIS/OIS active. At 4K the old f64 14-column gather was ~929 MB;
+        # f32 9-column is ~299 MB.
+        cols = 14 if ibis_any else 9
+        m = matrices[:, :cols][idx_map]  # (H, W, cols) per-pixel matrix rows
         # (Row-band / run-length segmentation was tried here: evaluating
         # per-run with a scalar matrix to avoid the ~80 MB gather. It is
         # SLOWER in pure Python — per-call numpy overhead dominates when
@@ -476,15 +485,19 @@ def cpu_undistort(
     else:
         # Wider kernels (Bicubic ±2 px, Lanczos4 ±8 px) would bleed the
         # constant border colour into near-edge samples. Replicate the edge
-        # instead, then paint the invalid / out-of-frame pixels with the
-        # background colour afterwards — keeps the BORDER_CONSTANT
-        # semantics of the bilinear path without the fringe.
+        # instead, and paint only the *invalid* pixels (w <= 0, r_limit,
+        # non-converged undistort) with the background colour afterwards.
+        # Coordinates that fall outside the frame stay replicated, matching
+        # upstream's sampler (clamp, no background): a coordinate-based oob
+        # paint flips on float rounding — f32 matrix data leaves the top
+        # row's map at y = -9.5e-7, and a row shifted by exactly one pixel
+        # lands its last samples on src_x == samp_w — turning edges black
+        # nondeterministically.
         output = cv2.remap(
             frame, map_x, map_y, interp_flag,
             borderMode=cv2.BORDER_REPLICATE,
         )
-        oob = (src_x < 0) | (src_x >= samp_w) | (src_y < 0) | (src_y >= samp_h)
-        paint = ~valid | oob
+        paint = ~valid
         if paint.any():
             if channels == 1:
                 output[paint] = border

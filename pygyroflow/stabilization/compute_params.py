@@ -176,6 +176,32 @@ class ComputeParams:
     digital_lens: Any = None
     digital_lens_params: list | None = None
 
+    def quat_lookup_table(self) -> tuple[np.ndarray, np.ndarray]:
+        """Sorted keys + (N, 4) xyzw table of ``quaternions`` for batched lookup.
+
+        Cached per instance (``id(quaternions)`` + length fingerprint). The
+        render loop calls this every frame; rebuilding the table is O(N)
+        scipy attribute calls (~20k keys -> tens of ms) for an unchanged
+        dict. ``quaternions`` is snapshotted by value into ComputeParams and
+        never mutated in place afterwards, so the weak fingerprint is safe.
+        """
+        cache = getattr(self, "_quat_table_cache", None)
+        fingerprint = (id(self.quaternions), len(self.quaternions))
+        if cache is not None and cache[0] == fingerprint:
+            return cache[1]
+        keys = sorted(self.quaternions.keys())
+        keys_arr = np.asarray(keys, dtype=np.int64)
+        if keys:
+            vals = np.asarray(
+                [self.quaternions[k]._rot.as_quat() for k in keys],
+                dtype=np.float64,
+            )
+        else:
+            vals = np.zeros((0, 4), dtype=np.float64)
+        table = (keys_arr, vals)
+        self._quat_table_cache = (fingerprint, table)
+        return table
+
     def calculate_camera_fovs(self) -> None:
         """Fill ``camera_diagonal_fovs``, one value per frame.
 

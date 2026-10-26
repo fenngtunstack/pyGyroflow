@@ -82,6 +82,215 @@ def _quat_at_timestamp(
     return quats[t0].slerp(quats[t1], alpha)
 
 
+def _offset_at_timestamp_batch(
+    offsets: dict[int, float],
+    ts_ms: np.ndarray,
+) -> np.ndarray:
+    """Vectorized :func:`pygyroflow.util.offset_at_timestamp`.
+
+    Same clamped-interpolation semantics, operation for operation: round to
+    us, clamp into ``[keys[0]+1, keys[-1]-1]`` (min-then-max order, matching
+    the scalar ``max(..., min(...))``), bracket via searchsorted-right, exact
+    hit returns the key's value, otherwise linear interpolation.
+    """
+    n = len(ts_ms)
+    if not offsets:
+        return np.zeros(n, dtype=np.float64)
+    keys = sorted(offsets.keys())
+    if len(keys) == 1:
+        return np.full(n, offsets[keys[0]], dtype=np.float64)
+
+    keys_arr = np.asarray(keys, dtype=np.int64)
+    vals = np.asarray([offsets[k] for k in keys], dtype=np.float64)
+    ts_us = np.round(np.asarray(ts_ms, dtype=np.float64) * 1000.0).astype(np.int64)
+    lookup = np.minimum(ts_us, keys_arr[-1] - 1)
+    lookup = np.maximum(lookup, keys_arr[0] + 1)
+
+    idx = np.searchsorted(keys_arr, lookup, side="right") - 1
+    np.clip(idx, 0, len(keys_arr) - 1, out=idx)
+    nxt = np.minimum(idx + 1, len(keys_arr) - 1)
+    t0 = keys_arr[idx]
+    t1 = keys_arr[nxt]
+    v0 = vals[idx]
+    v1 = vals[nxt]
+
+    delta = t1 - t0
+    safe = np.where(delta != 0, delta, 1)
+    fract = np.where(delta != 0, (lookup - t0) / safe, 0.0)
+    interp = v0 + (v1 - v0) * fract
+    return np.where(t0 == lookup, v0, interp)
+
+
+def _quats_at_timestamp_table(
+    keys_arr: np.ndarray,
+    vals: np.ndarray,
+    timestamp_us: np.ndarray,
+) -> np.ndarray:
+    """Batched quaternion lookup over a precomputed (keys, xyzw) table.
+
+    Input is microseconds, like the scalar helper. Mirrors it: round to us,
+    clamp outside the key range, searchsorted bracketing, exact hit returns
+    the key's quaternion, else slerp with the same shorter-arc /
+    near-parallel branches.
+    """
+    n = len(timestamp_us)
+    identity = np.array([0.0, 0.0, 0.0, 1.0])
+    if len(keys_arr) == 0:
+        return np.tile(identity, (n, 1))
+
+    ts = np.round(np.asarray(timestamp_us, dtype=np.float64)).astype(np.int64)
+    out = np.empty((n, 4), dtype=np.float64)
+    at_start = ts <= keys_arr[0]
+    at_end = ts >= keys_arr[-1]
+    out[at_start] = vals[0]
+    out[at_end] = vals[-1]
+
+    mid = ~(at_start | at_end)
+    if mid.any():
+        tsm = ts[mid]
+        idx = np.searchsorted(keys_arr, tsm, side="right") - 1
+        np.clip(idx, 0, len(keys_arr) - 2, out=idx)
+        t0 = keys_arr[idx]
+        t1 = keys_arr[idx + 1]
+        q1 = vals[idx]
+        q2 = vals[idx + 1]
+
+        exact = t0 == tsm
+        ne = t1 != t0
+        alpha = np.where(ne, (tsm - t0) / np.where(ne, t1 - t0, 1.0), 0.0)
+
+        dot = np.einsum("ij,ij->i", q1, q2)
+        flip = dot < 0.0
+        q2e = np.where(flip[:, np.newaxis], -q2, q2)
+        dote = np.where(flip, -dot, dot)
+
+        lin = dote > 0.9995
+        r_lin = q1 * (1.0 - alpha)[:, np.newaxis] + q2e * alpha[:, np.newaxis]
+        r_lin = r_lin / np.linalg.norm(r_lin, axis=1, keepdims=True)
+        theta = np.arccos(np.clip(dote, -1.0, 1.0))
+        sin_t = np.sin(theta)
+        sin_safe = np.where(sin_t != 0.0, sin_t, 1.0)
+        w0 = np.sin((1.0 - alpha) * theta) / sin_safe
+        w1 = np.sin(alpha * theta) / sin_safe
+        r_tri = w0[:, np.newaxis] * q1 + w1[:, np.newaxis] * q2e
+
+        r = np.where(lin[:, np.newaxis], r_lin, r_tri)
+        r[exact] = vals[idx[exact]]
+        out[mid] = r
+    return out
+
+
+def _quats_at_timestamp_batch(
+    quats: dict[int, Quat64],
+    keys: list[int],
+    timestamp_us: np.ndarray,
+) -> np.ndarray:
+    """Batched lookup straight from a quaternion dict (builds the table)."""
+    keys_arr = np.asarray(sorted(quats.keys()) if keys is None else keys, dtype=np.int64)
+    if quats:
+        vals = np.asarray([quats[k]._rot.as_quat() for k in keys_arr], dtype=np.float64)
+    else:
+        vals = np.zeros((0, 4), dtype=np.float64)
+    return _quats_at_timestamp_table(keys_arr, vals, timestamp_us)
+
+
+def compute_row_matrices(
+    quaternions: dict[int, Quat64],
+    smoothed_quaternions: dict[int, Quat64],
+    sync_offsets_adjusted: dict[int, float],
+    org_keys: list[int],
+    smoothed_quat_center: Quat64,
+    org_quat_center: Quat64,
+    image_rotation: np.ndarray,
+    new_k: np.ndarray,
+    *,
+    timestamp_ms: float,
+    start_ts: float,
+    row_readout_time: float,
+    num_rows: int,
+    has_rolling_shutter: bool,
+    framebuffer_inverted: bool,
+    suppress_rotation: bool,
+    quat_table: tuple[np.ndarray, np.ndarray] | None = None,
+) -> np.ndarray:
+    """Batched per-row (or single) stabilization matrices.
+
+    Vectorized replacement for the per-row Python loop that previously lived
+    in ``FrameTransform.at_timestamp`` (dict bisect + slerp + 3x3 inverse per
+    output row — ~300 ms per frame at 2160 rows, now single-digit ms). The
+    arithmetic matches the loop operation for operation; agreement is pinned
+    by ``tests/test_frame_transform_rs_batch.py`` against a verbatim copy of
+    the old loop.
+
+    ``quat_table`` is ``ComputeParams.quat_lookup_table()`` — pass it in the
+    render loop so the (keys, xyzw) table is built once per params snapshot
+    instead of once per frame.
+
+    Returns ``(num_rows, 14)`` float32: 9 inverse-transform entries + 5 IBIS
+    slots (left zero — no sensor stabilization data).
+    """
+    if num_rows <= 0:
+        return np.zeros((0, 14), dtype=np.float32)
+
+    if has_rolling_shutter:
+        row_ts = start_ts + row_readout_time * np.arange(num_rows, dtype=np.float64)
+    else:
+        row_ts = np.full(num_rows, float(timestamp_ms), dtype=np.float64)
+
+    # Sync-offset correction per row (mirrors GyroSource::quat_at_timestamp).
+    corrected_ms = row_ts - _offset_at_timestamp_batch(sync_offsets_adjusted, row_ts)
+    if quat_table is not None:
+        q_rows = _quats_at_timestamp_table(quat_table[0], quat_table[1], corrected_ms * 1000.0)
+    else:
+        q_rows = _quats_at_timestamp_batch(quaternions, org_keys, corrected_ms * 1000.0)
+
+    # quat = smoothed_center * org_center * org_at_time, then image rotation.
+    quat_rot = smoothed_quat_center._rot * org_quat_center._rot
+    quat_rot = quat_rot * Rotation.from_quat(q_rows)
+    R = image_rotation @ quat_rot.as_matrix()
+
+    # Coordinate system adaptation: camera coords (Y down) -> graphics (Y up).
+    if framebuffer_inverted:
+        R[:, 0, 2] *= -1.0
+        R[:, 1, 2] *= -1.0
+        R[:, 2, 0] *= -1.0
+        R[:, 2, 1] *= -1.0
+    else:
+        R[:, 0, 1] *= -1.0
+        R[:, 0, 2] *= -1.0
+        R[:, 1, 0] *= -1.0
+        R[:, 2, 0] *= -1.0
+
+    if suppress_rotation and not has_rolling_shutter:
+        # No rolling shutter: disable IBIS too — pure identity rows.
+        out = np.zeros((num_rows, 14), dtype=np.float32)
+        out[:, 0] = 1.0
+        out[:, 4] = 1.0
+        out[:, 8] = 1.0
+        return out
+    if suppress_rotation:
+        R[:] = np.eye(3)
+
+    # Inverse transform: (new_k * R)^-1. Singular rows fall back to zero,
+    # matching the scalar try/except (batch LAPACK failure retries row-wise).
+    combined = new_k @ R
+    try:
+        i_r = np.linalg.inv(combined)
+    except np.linalg.LinAlgError:
+        i_r = np.empty_like(combined)
+        for y in range(num_rows):
+            try:
+                i_r[y] = np.linalg.inv(combined[y])
+            except np.linalg.LinAlgError:
+                i_r[y] = 0.0
+
+    out = np.zeros((num_rows, 14), dtype=np.float32)
+    out[:, 0:3] = i_r[:, 0, :]
+    out[:, 3:6] = i_r[:, 1, :]
+    out[:, 6:9] = i_r[:, 2, :]
+    return out
+
+
 def _get_frame_readout_time(
     params: ComputeParams,
     timestamp_ms: float,
@@ -731,61 +940,29 @@ class FrameTransform:
         has_rolling_shutter = abs(frame_readout_time) > 0.0
         num_rows = rs_dim if has_rolling_shutter else 1
 
-        matrices = np.zeros((num_rows, 14), dtype=np.float32)
-
-        for y in range(num_rows):
-            # Time for this row's exposure. Without rolling shutter this is
-            # the frame center time, so the org lookups cancel and the
-            # composite degenerates to the ABSOLUTE smoothed orientation —
-            # matching upstream frame_transform.rs (quat = smoothed * org_c⁻¹
-            # * org_row). The old two-factor form (smoothed * org_c⁻¹) was a
-            # porting bug: it stabilized by the org-relative delta and the
-            # output kept following the original shake.
-            quat_time = timestamp_ms if not has_rolling_shutter else start_ts + row_readout_time * y
-            org_at_time = lookup_quat(params.quaternions, quat_time, org_keys)
-            quat = smoothed_quat_center * org_quat_center * org_at_time
-
-
-            # Quaternion -> 3x3 rotation matrix
-            r = image_rotation @ quat.to_rotation_matrix()
-
-            # Coordinate system adaptation:
-            # Flip Y-related elements to convert from camera coords (Y down)
-            # to graphics coords (Y up)
-            if params.framebuffer_inverted:
-                r[0, 2] *= -1.0
-                r[1, 2] *= -1.0
-                r[2, 0] *= -1.0
-                r[2, 1] *= -1.0
-            else:
-                r[0, 1] *= -1.0
-                r[0, 2] *= -1.0
-                r[1, 0] *= -1.0
-                r[2, 0] *= -1.0
-
-            # Suppress rotation mode: keep only translation
-            if params.suppress_rotation:
-                r = np.eye(3, dtype=np.float64)
-                if not has_rolling_shutter:
-                    # Disable IBIS too when no rolling shutter
-                    matrices[y, :] = 0.0
-                    matrices[y, 0] = 1.0
-                    matrices[y, 4] = 1.0
-                    matrices[y, 8] = 1.0
-                    continue
-
-            # Compute inverse transform: (new_k * R)^-1
-            combined = new_k @ r
-            try:
-                i_r = np.linalg.inv(combined)
-            except np.linalg.LinAlgError:
-                i_r = np.zeros((3, 3), dtype=np.float64)
-
-            # Pack: 9 matrix entries + 5 IBIS zeros
-            matrices[y, 0:3] = i_r[0, :].astype(np.float32)
-            matrices[y, 3:6] = i_r[1, :].astype(np.float32)
-            matrices[y, 6:9] = i_r[2, :].astype(np.float32)
-            # IBIS/OIS entries [9:14] remain zero (no sensor stabilization data)
+        # Per-row matrices via the batched helper (tests pin it against the
+        # previous per-row Python loop). Without rolling shutter the row time
+        # is the frame center, so the org lookups cancel and the composite
+        # degenerates to the ABSOLUTE smoothed orientation — matching
+        # upstream frame_transform.rs (quat = smoothed * org_c⁻¹ * org_row).
+        matrices = compute_row_matrices(
+            params.quaternions,
+            params.smoothed_quaternions,
+            params.sync_offsets_adjusted,
+            org_keys if params.quaternions else [],
+            smoothed_quat_center,
+            org_quat_center,
+            image_rotation,
+            new_k,
+            timestamp_ms=timestamp_ms,
+            start_ts=start_ts,
+            row_readout_time=row_readout_time,
+            num_rows=num_rows,
+            has_rolling_shutter=has_rolling_shutter,
+            framebuffer_inverted=params.framebuffer_inverted,
+            suppress_rotation=params.suppress_rotation,
+            quat_table=params.quat_lookup_table(),
+        )
 
         # --- 8. Build KernelParams ---
         kernel_params = KernelParams()

@@ -154,9 +154,11 @@ class OpenCVFisheyeModel(DistortionModelBase):
         if _cv2 is not None:
             # cv2.fisheye.distortPoints: same KB polynomial, evaluated in C.
             # Numerically equivalent to the numpy path to ~1e-8 (verified by
-            # tests/test_distortion_cv2_parity.py).
+            # tests/test_distortion_cv2_parity.py). Keep the input dtype —
+            # cv2 accepts f32 and f64, and the full-frame stabilization map
+            # arrives in f32; forcing f64 here doubled its memory traffic.
             pts = np.ascontiguousarray(
-                np.stack((x, y), axis=-1, dtype=np.float64).reshape(-1, 1, 2)
+                np.stack((x, y), axis=-1, dtype=x.dtype).reshape(-1, 1, 2)
             )
             out = _cv2.fisheye.distortPoints(pts, _IDENTITY_K, _kb_coeffs(params))
             out = out.reshape(x.shape + (2,))
