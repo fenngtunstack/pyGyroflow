@@ -13,6 +13,8 @@ without one is a preset, and anything else is a video.
 Options:
     --codec       Output codec (H.264/AVC, H.265/HEVC, ProRes)
     --bitrate     Output bitrate in Mbps (0 = auto)
+    --crf         Constant-quality CRF (>0 enables; replaces --bitrate)
+    --encoder-preset  Encoder speed preset for H.264/H.265/AV1 (e.g. "fast")
     --lens        Lens profile name or path
     --preset      Preset to apply (a .gyroflow, or inline JSON)
     --export-project N  Write a project file instead of rendering
@@ -126,8 +128,35 @@ def project_output_path(rendered_path, suffix=DEFAULT_SUFFIX):
     return os.path.join(folder, stem + ".gyroflow")
 
 
-def main(argv=None) -> None:
-    """CLI entry point. *argv* defaults to ``sys.argv[1:]`` (test hook)."""
+# Persistent defaults (C-10): the same keys upstream's settings.json
+# drives — a plain `-p`/`-s` JSON blob in the file replaces having to
+# repeat it on every invocation. Explicit flags win over the file.
+# Loaded per main() call (not at import) so tests can monkeypatch
+# Settings.load and each invocation sees the current file.
+_settings = None
+
+
+def _load_settings() -> None:
+    global _settings
+    try:
+        from pygyroflow.settings import Settings
+
+        _settings = Settings()
+        _settings.load()
+    except Exception:
+        _settings = None
+
+
+def _settings_json(key: str):
+    if _settings is None:
+        return None
+    value = _settings.get(key)
+    return json.dumps(value) if isinstance(value, dict) else None
+
+
+def build_parser() -> "argparse.ArgumentParser":
+    """Build the CLI parser. Split from :func:`main` so tests (and tools)
+    can parse arguments without entering the render flow."""
     parser = argparse.ArgumentParser(
         prog="pygyroflow",
         description="Video stabilization using PyGyroFlow",
@@ -175,6 +204,21 @@ def main(argv=None) -> None:
         help="Output bitrate in Mbps (0 = auto)",
     )
     parser.add_argument(
+        "--crf",
+        type=float,
+        default=0,
+        help="Constant-quality CRF rate control, >0 enables (0 = off). "
+             "Replaces --bitrate; only on CRF-capable encoders "
+             "(H.264/H.265/AV1) — others drop it with a warning",
+    )
+    parser.add_argument(
+        "--encoder-preset",
+        default="",
+        help="Encoder speed preset for H.264/H.265/AV1 output (e.g. "
+             "'fast' trades file size for encode speed). Ignored with a "
+             "warning on encoders without a preset option",
+    )
+    parser.add_argument(
         "--lens",
         help="Lens profile name or path to JSON file",
     )
@@ -197,22 +241,6 @@ def main(argv=None) -> None:
              "\"{'stabilization': {'fov': 1.5}}\". Repeatable, applied in "
              "order after any preset given as a positional input",
     )
-    # Persistent defaults (C-10): the same keys upstream's settings.json
-    # drives — a plain `-p`/`-s` JSON blob in the file replaces having to
-    # repeat it on every invocation. Explicit flags win over the file.
-    try:
-        from pygyroflow.settings import Settings
-        _settings = Settings()
-        _settings.load()
-    except Exception:
-        _settings = None
-
-    def _settings_json(key: str):
-        if _settings is None:
-            return None
-        value = _settings.get(key)
-        return json.dumps(value) if isinstance(value, dict) else None
-
     parser.add_argument(
         "-p", "--output-params",
         metavar="JSON",
@@ -343,7 +371,13 @@ def main(argv=None) -> None:
         action="store_true",
         help="Enable verbose logging",
     )
+    return parser
 
+
+def main(argv=None) -> None:
+    """CLI entry point. *argv* defaults to ``sys.argv[1:]`` (test hook)."""
+    _load_settings()
+    parser = build_parser()
     args = parser.parse_args(argv)
 
     # Persistent defaults: an explicit flag beats the settings file.
@@ -577,6 +611,8 @@ def main(argv=None) -> None:
             render_options = {
                 "codec": args.codec,
                 "bitrate": args.bitrate,
+                "crf": args.crf,
+                "encoder_preset": args.encoder_preset,
                 "use_gpu": args.gpu,
                 "audio": not args.no_audio,
                 "interpolation": {

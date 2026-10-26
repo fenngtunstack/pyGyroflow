@@ -2045,6 +2045,11 @@ class StabilizationManager:
                 - pad_with_black / preserve_other_tracks: keep the whole clip
                   and ignore trim ranges, matching upstream's gate on those
                   two flags.
+                - encoder_preset: x264-family encode-speed preset (e.g.
+                  "fast", "medium"). Dropped with a warning on encoders
+                  without a preset option.
+                - crf: constant-quality rate control (>0 enables). Replaces
+                  the bit-rate target; only on CRF-capable encoders.
                 - use_gpu: Whether to use GPU acceleration (default: False).
                   The GPU (wgpu) undistort path is numerically verified:
                   identity bit-exact vs CPU bilinear (also under lavapipe).
@@ -2092,6 +2097,11 @@ class StabilizationManager:
 
         codec = options.get("codec", "H.265/HEVC")
         bitrate = options.get("bitrate", 0)
+        # x264-family encoder knobs: encode-speed preset and constant-quality
+        # CRF (crf > 0 replaces the bit-rate target). Dropped with a warning
+        # on encoders without these options (prores/dnxhd/...).
+        encoder_preset = str(options.get("encoder_preset") or "")
+        crf = float(options.get("crf") or 0)
         use_gpu = options.get("use_gpu", False)
         # Upstream Gyroflow interpolation indices: 0 Bilinear / 1 Bicubic /
         # 2 Lanczos4 (their default) / 3-6 EWA (implemented, but ~10x the CPU
@@ -2113,7 +2123,8 @@ class StabilizationManager:
         out_w = self.params.output_size[0] or width
         out_h = self.params.output_size[1] or height
 
-        proc.create_output(output_path, out_w, out_h, fps, codec=codec, bitrate=bitrate)
+        proc.create_output(output_path, out_w, out_h, fps, codec=codec, bitrate=bitrate,
+                           encoder_preset=encoder_preset, crf=crf)
 
         # --- Frame-rate scaling and video speed (C-05) ---
         # These are different things doing different jobs, and conflating

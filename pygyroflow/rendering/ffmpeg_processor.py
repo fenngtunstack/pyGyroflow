@@ -84,6 +84,14 @@ _ENCODER_PROFILE: dict[str, int] = {"prores_ks": 3}
 # 4:2:2 1080p entry). When the user gave no bitrate, this default applies.
 _ENCODER_DEFAULT_BITRATE: dict[str, int] = {"dnxhd": 36_000_000}
 
+# Encoders that accept an x264-family "preset" (encode speed vs. compression)
+# and "crf" (constant-quality rate control) as private options at
+# avcodec_open2. Feeding either to an encoder without that option fails the
+# open with AVERROR_OPTION_NOT_FOUND, so unsupported codecs drop the knob
+# with a warning instead of failing the render.
+_ENCODER_PRESET_CODECS = {"libx264", "libx264rgb", "libx265", "libsvtav1"}
+_ENCODER_CRF_CODECS = {"libx264", "libx264rgb", "libx265", "libsvtav1", "libaom-av1"}
+
 
 def _encoder_available(name: str) -> bool:
     import av  # lazily imported by this module
@@ -355,6 +363,8 @@ class FfmpegProcessor(VideoProcessor):
         fps: float,
         codec: str = "H.265/HEVC",
         bitrate: float = 0.0,
+        encoder_preset: str = "",
+        crf: float = 0.0,
     ) -> None:
         """Set up the output encoder.
 
@@ -364,6 +374,13 @@ class FfmpegProcessor(VideoProcessor):
         never a truncated half-video — and a re-run over an existing good
         file cannot destroy it. Sequence (image2) outputs skip this: their
         per-frame files are already granular.
+
+        ``encoder_preset`` (x264-family encode-speed preset, e.g. "fast")
+        and ``crf`` (constant-quality rate control, >0 enables) are passed
+        through to encoders that accept them and dropped with a warning on
+        the rest. CRF replaces the bit-rate target entirely — requesting
+        both would leave some encoders in ABR — so an explicit bit rate is
+        ignored while CRF is active.
         """
         self._final_output_path = path
         import av  # type: ignore[import-untyped]
@@ -429,8 +446,35 @@ class FfmpegProcessor(VideoProcessor):
                         self._output_container.metadata[key] = value
             except Exception:
                 log.debug("Could not copy container metadata", exc_info=True)
+        # Encoder speed/quality knobs: preset passthrough and CRF rate
+        # control, dropped with a warning on encoders that have no such
+        # private option (avcodec_open2 would reject the whole open).
+        codec_options: dict[str, str] = {}
+        crf_active = False
+        if crf > 0:
+            if codec_name in _ENCODER_CRF_CODECS:
+                codec_options["crf"] = str(int(crf))
+                crf_active = True
+                if bitrate > 0:
+                    log.warning(
+                        "crf=%g given; ignoring bitrate=%g (CRF is a "
+                        "constant-quality mode)", crf, bitrate,
+                    )
+            else:
+                log.warning(
+                    "%s has no CRF option; ignoring crf=%g", codec_name, crf
+                )
+        if encoder_preset:
+            if codec_name in _ENCODER_PRESET_CODECS:
+                codec_options["preset"] = encoder_preset
+            else:
+                log.warning(
+                    "%s has no preset option; ignoring preset=%r",
+                    codec_name, encoder_preset,
+                )
+
         self._output_stream = self._output_container.add_stream(
-            codec_name, rate=fps_frac
+            codec_name, rate=fps_frac, options=codec_options or None
         )
         self._output_stream.width = width
         self._output_stream.height = height
@@ -446,7 +490,10 @@ class FfmpegProcessor(VideoProcessor):
                     codec_name, profile,
                 )
 
-        if bitrate > 0:
+        if crf_active:
+            # Constant-quality mode: no bit-rate target alongside CRF.
+            pass
+        elif bitrate > 0:
             self._output_stream.bit_rate = int(bitrate * 1_000_000)
         elif codec_name in _ENCODER_DEFAULT_BITRATE:
             self._output_stream.bit_rate = _ENCODER_DEFAULT_BITRATE[codec_name]

@@ -405,3 +405,74 @@ class TestDnxhdAndAv1:
         proc.process_frames(lambda img, ts, idx: img)
         proc.close()
         assert out.exists() and out.stat().st_size > 0
+
+
+class TestEncoderPresetAndCrf:
+    """P2-10: preset/CRF knobs reach the encoder — and only where they exist.
+
+    An option avcodec_open2 does not know fails the whole open, so the
+    processor must pass the knobs through on x264-family encoders and drop
+    them (with a warning) everywhere else.
+    """
+
+    def test_preset_and_crf_reach_x264(self, tmp_path):
+        src = tmp_path / "in.mp4"
+        _write_source(src)
+        out = tmp_path / "out_crf.mov"
+        proc = FfmpegProcessor()
+        proc.open_input(str(src))
+        proc.create_output(str(out), 64, 48, 30.0, codec="H.264/AVC",
+                           encoder_preset="ultrafast", crf=28)
+        opts = proc._output_stream.options
+        assert opts.get("preset") == "ultrafast"
+        assert opts.get("crf") == "28"
+        # CRF replaces the bit-rate target: no ABR alongside constant quality.
+        assert not proc._output_stream.bit_rate
+        proc.process_frames(lambda img, ts, idx: img)
+        proc.close()
+        assert out.exists() and out.stat().st_size > 0
+
+    def test_preset_alone_keeps_bitrate_path(self, tmp_path):
+        src = tmp_path / "in.mp4"
+        _write_source(src)
+        out = tmp_path / "out_preset.mov"
+        proc = FfmpegProcessor()
+        proc.open_input(str(src))
+        proc.create_output(str(out), 64, 48, 30.0, codec="H.264/AVC",
+                           bitrate=2.0, encoder_preset="ultrafast")
+        assert proc._output_stream.options.get("preset") == "ultrafast"
+        assert "crf" not in (proc._output_stream.options or {})
+        assert proc._output_stream.bit_rate == 2_000_000
+        proc.process_frames(lambda img, ts, idx: img)
+        proc.close()
+        assert out.exists() and out.stat().st_size > 0
+
+    def test_unsupported_codec_drops_knobs_with_warning(self, tmp_path, caplog):
+        import logging
+
+        src = tmp_path / "in.mp4"
+        _write_source(src)
+        out = tmp_path / "out_prores.mov"
+        proc = FfmpegProcessor()
+        proc.open_input(str(src))
+        with caplog.at_level(logging.WARNING):
+            proc.create_output(str(out), 64, 48, 30.0, codec="ProRes",
+                               encoder_preset="ultrafast", crf=28)
+        dropped = [r.message for r in caplog.records
+                   if "no CRF option" in r.message or "no preset option" in r.message]
+        assert len(dropped) == 2, dropped
+        assert not (proc._output_stream.options or {}).get("preset")
+        assert not (proc._output_stream.options or {}).get("crf")
+        proc.process_frames(lambda img, ts, idx: img)
+        proc.close()
+        assert out.exists() and out.stat().st_size > 0
+
+    def test_cli_flags_exist(self):
+        from pygyroflow.cli.main import build_parser
+
+        parser = build_parser()
+        args = parser.parse_args(
+            ["--crf", "22", "--encoder-preset", "fast", "in.mp4", "-o", "out.mp4"]
+        )
+        assert args.crf == 22
+        assert args.encoder_preset == "fast"
