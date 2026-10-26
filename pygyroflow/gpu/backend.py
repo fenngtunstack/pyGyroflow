@@ -233,19 +233,30 @@ class WgpuBackend:
 
         import wgpu  # type: ignore[import-untyped]
 
-        # Determine scalar type for the shader. All integer dtypes are
-        # promoted to f32 on upload (the shader's f32 path reads values
-        # directly via f32(input_buffer[...])); the prior u32 path packed
-        # each uint8 into a float32 bit-pattern via view(), which corrupted
-        # values (255 -> 3.57e-43). f32 upload + clip-on-readback is correct.
+        # Input upload format. All integer dtypes used to be promoted to f32
+        # (12 B/px for RGB); the prior u32 attempt packed each uint8 into a
+        # float32 BIT-PATTERN via view(), which corrupted values
+        # (255 -> 3.57e-43). The packed path below is different: four channel
+        # BYTES into one u32 word (r | g<<8 | b<<16), unpacked with shifts in
+        # the shader — exact integer values, 3-4x less upload traffic. f32
+        # upload remains for u16/f32 inputs.
+        packed_u32 = input_frame.dtype == np.uint8
+        if packed_u32:
+            padded, stride_words = _pack_u8_words(input_frame, h, w, channels)
+            # In packed mode params.stride counts u32 words per row (the
+            # shader's read_input_at indexes words, not channel elements).
+            original_stride = kernel_params.stride
+            kernel_params.stride = stride_words
+        else:
+            padded = input_frame.astype(np.float32)
+
         scalar_type = "f32"
-        padded = input_frame.astype(np.float32)
 
         out_h = kernel_params.output_height
         out_w = kernel_params.output_width
 
         # Build the shader (cached: the source only changes with the model).
-        shader_key = (distortion_model_wgsl, digital_lens_wgsl, scalar_type)
+        shader_key = (distortion_model_wgsl, digital_lens_wgsl, packed_u32)
         shader_code = self._shader_code_cache.get(shader_key)
         if shader_code is None:
             shader_code = build_undistort_shader(
@@ -253,6 +264,7 @@ class WgpuBackend:
                 digital_lens_wgsl=digital_lens_wgsl,
                 use_buffer_input=True,
                 scalar_type=scalar_type,
+                input_packed_u32=packed_u32,
             )
             if len(self._shader_code_cache) > 16:
                 self._shader_code_cache.clear()
@@ -288,6 +300,11 @@ class WgpuBackend:
 
         # Contents change per frame; the allocations do not.
         params_bytes = kernel_params.to_bytes()
+        if packed_u32:
+            # Restore the caller's struct — the patched stride only exists in
+            # the serialized params above; sharing kp across calls must not
+            # leak the word stride into a later f32-upload call.
+            kernel_params.stride = original_stride
         in_bytes = padded.nbytes
         out_floats = (out_h, out_w, max(channels, 1))
         out_bytes = int(np.prod(out_floats)) * 4
@@ -378,7 +395,7 @@ class WgpuBackend:
         # Per-frame contents: upload without intermediate tobytes() copies
         # (write_buffer accepts anything buffer-compatible).
         self._queue.write_buffer(buf_input, 0, padded)
-        self._queue.write_buffer(buf_params, 0, kernel_params.to_bytes())
+        self._queue.write_buffer(buf_params, 0, params_bytes)
         if matrices.dtype == np.float32:
             self._queue.write_buffer(buf_matrices, 0, matrices)
         else:
@@ -466,4 +483,28 @@ class WgpuBackend:
 # ------------------------------------------------------------------
 # Helpers
 # ------------------------------------------------------------------
-# (removed) _pack_to_u32: see note at the f32 upload path above.
+
+def _pack_u8_words(frame: np.ndarray, h: int, w: int, channels: int):
+    """Pack an 8-bit frame into u32 words for the packed-input shader.
+
+    Layout matches the shader's {input_packed_u32} block: little-endian
+    words, channel i in byte i. 3-channel frames get a zero pad byte
+    (copy is unavoidable — w*3 is not word aligned); 4-channel frames
+    view directly; greyscale packs four pixels per word with each row
+    padded to whole words. Returns (words, stride_words_per_row).
+
+    This is byte packing, NOT the bit-reinterpret the removed _pack_to_u32
+    did (u8 view()ed as f32 corrupted 255 into 3.57e-43)."""
+    if channels == 4:
+        contiguous = np.ascontiguousarray(frame)
+        return contiguous.view(np.uint32).reshape(h, w), w
+    if channels == 1:
+        words_per_row = (w + 3) // 4
+        buf = np.zeros((h, words_per_row * 4), dtype=np.uint8)
+        buf[:, :w] = frame.reshape(h, w)
+        return buf.view(np.uint32).reshape(h, words_per_row), words_per_row
+    # 3 channels (the common decode path): pad each pixel to 4 bytes.
+    padded = np.zeros((h, w, 4), dtype=np.uint8)
+    padded[:, :, :3] = frame
+    return padded.view(np.uint32).reshape(h, w), w
+

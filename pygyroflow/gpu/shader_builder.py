@@ -18,6 +18,7 @@ def build_undistort_shader(
     digital_lens_wgsl: str = "",
     use_buffer_input: bool = True,
     scalar_type: str = "f32",
+    input_packed_u32: bool = False,
 ) -> str:
     """Build the WGSL undistort shader by injecting distortion model functions.
 
@@ -25,13 +26,19 @@ def build_undistort_shader(
     - LENS_MODEL_FUNCTIONS; -> replaced with distortion model WGSL code
     - {texture_input}...{/texture_input} -> removed for buffer input path
     - {buffer_input}...{/buffer_input} -> removed for texture input path
+    - {input_planar}...{/input_planar} / {input_packed_u32}... -> the buffer
+      read in ``read_input_at``: one scalar per channel element, or 8-bit
+      channels packed little-endian into u32 words (host pads 3-channel to
+      4 bytes per pixel; greyscale packs 4 pixels per word with rows padded)
     - SCALAR -> replaced with scalar type
+    - INPUT_SCALAR -> input buffer element type (u32 when packed)
 
     Args:
         distortion_model_wgsl: WGSL code for distort_point and undistort_point.
         digital_lens_wgsl: WGSL code for digital lens, or empty for passthrough.
         use_buffer_input: True = use storage buffers, False = use textures.
         scalar_type: "f32" or "u32".
+        input_packed_u32: read the input as packed u32 words (8-bit frames).
 
     Returns:
         Complete WGSL shader code ready for wgpu-py.
@@ -56,10 +63,21 @@ fn digital_distort_point(uv: vec2<f32>) -> vec2<f32> { return uv; }
     # When using texture input (render pipeline), strip buffer blocks.
     if use_buffer_input:
         template = _strip_blocks(template, "texture_input")
+        # Strip the variant we are NOT using — the other one survives.
+        template = _strip_blocks(
+            template, "input_planar" if input_packed_u32 else "input_packed_u32"
+        )
     else:
         template = _strip_blocks(template, "buffer_input")
+        template = _strip_blocks(template, "input_packed_u32")
+        template = _strip_blocks(template, "input_planar")
 
-    # 3. Replace scalar type placeholder
+    # 3. Replace scalar type placeholders. The output stays planar SCALAR
+    #    (f32 math + readback); only the input element type changes.
+    #    INPUT_SCALAR first — it contains "SCALAR" as a substring.
+    template = template.replace(
+        "INPUT_SCALAR", "u32" if input_packed_u32 else scalar_type
+    )
     template = template.replace("SCALAR", scalar_type)
 
     # 4. Remove @fragment from variable declarations (compat with wgpu >= 0.20).

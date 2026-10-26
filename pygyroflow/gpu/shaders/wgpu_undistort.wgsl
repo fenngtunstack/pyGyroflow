@@ -60,7 +60,7 @@ struct KernelParams {
 @group(0) @binding(5) @fragment var input_texture: texture_2d<SCALAR>;
 // {/texture_input}
 // {buffer_input}
-@group(0) @binding(5) @fragment var<storage, read> input_buffer: array<SCALAR>;
+@group(0) @binding(5) @fragment var<storage, read> input_buffer: array<INPUT_SCALAR>;
 @group(0) @binding(6) @fragment var<storage, read_write> output_buffer: array<SCALAR>;
 // {/buffer_input}
 
@@ -128,6 +128,7 @@ fn read_input_at(uv: vec2<i32>) -> vec4<f32> {
     return vec4<f32>(textureLoad(input_texture, uv, 0));
     // {/texture_input}
     // {buffer_input}
+    // {input_planar}
     let stride_px = params.stride / (bytes_per_pixel / pix_element_count);
     let buffer_pos = u32((uv.y * stride_px) + uv.x * pix_element_count);
     return vec4<f32>(
@@ -136,6 +137,28 @@ fn read_input_at(uv: vec2<i32>) -> vec4<f32> {
         f32(input_buffer[buffer_pos + 2u]),
         f32(input_buffer[buffer_pos + 3u])
     );
+    // {/input_planar}
+    // {input_packed_u32}
+    // 8-bit channels packed little-endian into u32 words, one word per
+    // pixel (3/4 channels) or four pixels per word (greyscale, rows padded
+    // to whole words — params.stride then counts words per row). Unpacking
+    // yields the exact integer channel values the planar f32 upload would
+    // have carried, so the two paths decode identically.
+    if (pix_element_count == 1) {
+        let row_word = u32(uv.y) * u32(params.stride) + (u32(uv.x) / 4u);
+        let sh = (u32(uv.x) % 4u) * 8u;
+        let v = f32((input_buffer[row_word] >> sh) & 0xFFu);
+        return vec4<f32>(v, v, v, v);
+    }
+    let word_index = u32(uv.y) * u32(params.stride) + u32(uv.x);
+    let word = input_buffer[word_index];
+    return vec4<f32>(
+        f32(word & 0xFFu),
+        f32((word >> 8u) & 0xFFu),
+        f32((word >> 16u) & 0xFFu),
+        f32((word >> 24u) & 0xFFu)
+    );
+    // {/input_packed_u32}
     // {/buffer_input}
 }
 

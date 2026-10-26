@@ -262,3 +262,99 @@ class TestGpuInterpolation:
         transform = FrameTransform.at_timestamp(cp, timestamp_ms=100.0, frame=10)
         cpu_out = cpu_undistort(frame, transform, interpolation=cpu_interp)
         assert np.abs(gpu_out.astype(int) - cpu_out.astype(int)).max() <= 3
+
+
+class TestPackedU32Input:
+    """P2-8 high tier: 8-bit frames upload as packed u32 words.
+
+    The shader unpacks the exact integer channel values the planar f32
+    upload carried, so both upload formats must decode to identical output
+    — the packed path only saves upload traffic (3x for RGB, 4x grey),
+    never changes results. The removed _pack_to_u32 failed exactly here:
+    it reinterpreted u8 bytes as f32 bit patterns (255 -> 3.57e-43).
+    """
+
+    def _transform(self, coeffs=(0.08, 0.02, -0.005, 0.001), size=64, identity=False):
+        quats = {
+            i * 10000: Quat64.from_euler_angles(
+                0.0 if identity else 0.001 * i, 0.0, 0.0)
+            for i in range(30)
+        }
+        cp = ComputeParams(
+            width=size, height=size, output_width=size, output_height=size,
+            frame_count=30, scaled_fps=100.0, scaled_duration_ms=300.0,
+            quaternions=dict(quats), smoothed_quaternions=dict(quats),
+            fovs=[1.0] * 30, fov_scale=1.0,
+            camera_matrix=np.array([
+                [size / 2.0, 0.0, size / 2.0],
+                [0.0, size / 2.0, size / 2.0],
+                [0.0, 0.0, 1.0],
+            ]),
+            distortion_coeffs=list(coeffs) + [0.0] * 8,
+            frame_readout_time=0.0,
+        )
+        return FrameTransform.at_timestamp(cp, timestamp_ms=100.0, frame=10)
+
+    def test_packed_output_equals_f32_upload_output(self):
+        from pygyroflow.gpu import WgpuBackend
+
+        size = 64
+        frame = np.random.default_rng(19).integers(0, 255, (size, size, 3), dtype=np.uint8)
+        transform = self._transform(size=size)
+        kp = transform.kernel_params
+        kp.interpolation = 2
+        _patch_kernel_params(kp, size, 3)
+        backend = WgpuBackend()
+        model = dm_from_name(transform.distortion_model_name)
+
+        gpu_u8 = backend.undistort_frame(
+            input_frame=frame, kernel_params=kp, matrices=transform.matrices,
+            distortion_model_wgsl=model.wgsl_functions())
+        gpu_f32 = backend.undistort_frame(
+            input_frame=frame.astype(np.float32), kernel_params=kp,
+            matrices=transform.matrices,
+            distortion_model_wgsl=model.wgsl_functions())
+
+        assert gpu_u8.dtype == np.uint8
+        # Identical decode in, identical math => identical out (the f32
+        # clip+cast replicates the u8 path's readback conversion).
+        np.testing.assert_array_equal(
+            gpu_u8, np.clip(gpu_f32, 0.0, 255.0).astype(np.uint8))
+
+    def test_grey_packed_identity(self):
+        """Grey 4-pixels-per-word packing decodes exactly: with an identity
+        map the output must equal the input, same bar as the RGB identity
+        test. (GPU vs CPU bilinear differ by rounding on non-identity maps
+        — fixed-point weights here vs float there — so exact comparison is
+        only meaningful at identity.)"""
+        from pygyroflow.gpu import WgpuBackend
+
+        size = 64
+        frame = np.random.default_rng(23).integers(0, 255, (size, size), dtype=np.uint8)
+        transform = self._transform(coeffs=(0.0,) * 4, size=size, identity=True)
+        kp = transform.kernel_params
+        kp.interpolation = CPU_TO_UPSTREAM_INTERPOLATION[0]
+        _patch_kernel_params(kp, size, 1)
+        backend = WgpuBackend()
+        model = dm_from_name(transform.distortion_model_name)
+        gpu_out = backend.undistort_frame(
+            input_frame=frame, kernel_params=kp, matrices=transform.matrices,
+            distortion_model_wgsl=model.wgsl_functions())
+        np.testing.assert_array_equal(gpu_out.reshape(size, size), frame)
+
+    def test_pack_words_layout(self):
+        from pygyroflow.gpu.backend import _pack_u8_words
+
+        rgb = np.random.default_rng(29).integers(0, 255, (5, 7, 3), dtype=np.uint8)
+        words, stride = _pack_u8_words(rgb, 5, 7, 3)
+        assert words.shape == (5, 7) and words.dtype == np.uint32 and stride == 7
+        w0 = int(words[0, 0])
+        assert (w0 & 0xFF) == rgb[0, 0, 0]
+        assert (w0 >> 8) & 0xFF == rgb[0, 0, 1]
+        assert (w0 >> 16) & 0xFF == rgb[0, 0, 2]
+        assert (w0 >> 24) & 0xFF == 0
+
+        grey = np.random.default_rng(31).integers(0, 255, (5, 7), dtype=np.uint8)
+        gwords, gstride = _pack_u8_words(grey, 5, 7, 1)
+        assert gstride == 2  # 7 pixels -> 2 words per row
+        np.testing.assert_array_equal(gwords.view(np.uint8).reshape(5, 8)[:, :7], grey)
