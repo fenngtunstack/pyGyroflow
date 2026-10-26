@@ -86,6 +86,13 @@ class TimelineWidget(QWidget):
         self._slider.blockSignals(False)
         self._update_label(frame)
 
+    def set_playing(self, playing: bool) -> None:
+        """Reflect playback state on the play button without re-emitting."""
+        self._play_btn.blockSignals(True)
+        self._play_btn.setChecked(playing)
+        self._play_btn.blockSignals(False)
+        self._play_btn.setText("⏸" if playing else "▶")
+
     def set_chart_text(self, text: str) -> None:
         """Update the gyro chart placeholder text."""
         self._chart_label.setText(text)

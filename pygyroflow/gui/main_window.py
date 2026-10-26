@@ -96,6 +96,19 @@ class MainWindow(QMainWindow):
         from pygyroflow.manager import StabilizationManager
         self.manager = StabilizationManager()
 
+        # -- Preview playback: a timer steps the timeline while playing.
+        # Each tick reuses the seek path (decode + stabilize + preview), so
+        # playback shows the same stabilized frames as scrubbing. The
+        # interval caps the rate — stabilizing a 4K frame takes longer than
+        # a frame duration, and a queue that always runs behind just adds
+        # latency without dropping anything.
+        from PySide6.QtCore import QTimer
+
+        self._playback_timer = QTimer(self)
+        self._playback_timer.setTimerType(Qt.TimerType.CoarseTimer)
+        self._playback_timer.timeout.connect(self._on_playback_tick)
+        self._playback_frame = 0
+
         # -- Wire signals --
         self._connect_signals()
 
@@ -110,9 +123,19 @@ class MainWindow(QMainWindow):
         Call this before constructing MainWindow if you don't already
         have a QApplication.
         """
+        import locale
+
+        # QApplication calls setlocale(LC_ALL, "") on construction, and the
+        # system locale then leaks into libav's number formatting — audio
+        # encodes start failing with obfuscated UnicodeDecodeErrors (the
+        # localized ffmpeg message defeats PyAV's ASCII error decoding).
+        # Restore whatever Python had: empirically LC_NUMERIC is not enough,
+        # the whole category set has to go back (the VLC-class fix).
+        previous = locale.setlocale(locale.LC_ALL, None)
         app = QApplication.instance()
         if app is None:
             app = QApplication(sys.argv)
+            locale.setlocale(locale.LC_ALL, previous)
         return app
 
     # ================================================================== #
@@ -151,6 +174,7 @@ class MainWindow(QMainWindow):
         self.settings_panel.smoothing_changed.connect(self._on_smoothing_changed)
         self.settings_panel.smoothness_changed.connect(self._on_smoothness_changed)
         self.settings_panel.horizon_amount_changed.connect(self._on_horizon_changed)
+        self.settings_panel.max_zoom_changed.connect(self._on_max_zoom_changed)
         self.settings_panel.sync_requested.connect(self._auto_sync)
 
         # Lens browser -> manager
@@ -158,6 +182,37 @@ class MainWindow(QMainWindow):
 
         # Timeline -> video position
         self.timeline.position_changed.connect(self._on_frame_seek)
+        self.timeline.play_toggled.connect(self._on_play_toggled)
+
+    def _on_max_zoom_changed(self, value: float) -> None:
+        self.manager.set_max_zoom(value)
+        self._recompute()
+
+    def _on_play_toggled(self, playing: bool) -> None:
+        if playing:
+            if self.manager.params.fps <= 0:
+                self.timeline.set_playing(False)
+                return
+            # Cap the tick rate: no point firing faster than the manager
+            # can stabilize a preview frame.
+            interval = max(33, int(1000.0 / self.manager.params.fps))
+            self._playback_timer.start(interval)
+        else:
+            self._playback_timer.stop()
+
+    def _on_playback_tick(self) -> None:
+        frame_count = self.manager.params.frame_count
+        if frame_count <= 0 or self._playback_frame >= frame_count - 1:
+            self._playback_frame = 0 if frame_count <= 0 else self._playback_frame
+            self._stop_playback()
+            return
+        self._playback_frame += 1
+        self.timeline.set_position(self._playback_frame)
+        self._on_frame_seek(self._playback_frame)
+
+    def _stop_playback(self) -> None:
+        self._playback_timer.stop()
+        self.timeline.set_playing(False)
 
     # ================================================================== #
     #  Menu actions                                                        #
@@ -192,6 +247,9 @@ class MainWindow(QMainWindow):
         )
         self.video_widget.set_video_info(info)
         self.timeline.set_frame_count(frames if isinstance(frames, int) else 0)
+        # New clip: playback restarts from the top.
+        self._stop_playback()
+        self._playback_frame = 0
 
         # Trigger recomputation
         try:
@@ -321,6 +379,7 @@ class MainWindow(QMainWindow):
         The old handler only printed the frame number to the status bar;
         the preview widget was never fed.
         """
+        self._playback_frame = frame
         url = self.manager.input_file.url
         fps = self.manager.params.fps
         if not url or fps <= 0:

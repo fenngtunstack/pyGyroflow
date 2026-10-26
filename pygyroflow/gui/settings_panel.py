@@ -56,6 +56,7 @@ class SettingsPanel(QScrollArea):
     zoom_window_changed = Signal(float)
     horizon_amount_changed = Signal(float)
     sync_requested = Signal()
+    max_zoom_changed = Signal(float)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -139,6 +140,7 @@ class SettingsPanel(QScrollArea):
         self._max_zoom.setRange(1.0, 20.0)
         self._max_zoom.setValue(5.0)
         self._max_zoom.setSingleStep(0.5)
+        self._max_zoom.valueChanged.connect(self.max_zoom_changed.emit)
         form.addRow("Max zoom:", self._max_zoom)
 
         group.setLayout(form)
