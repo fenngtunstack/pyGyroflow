@@ -79,11 +79,16 @@
 
 ## P2 — 渲染性能（P0-6 回归测试兜底后进行）
 
-- **P2-1 cv2.remap 采样 [x]（2026-08-15）**: `cpu_undistort.py:202` 每帧重建 np.mgrid 全坐标网格；畸变部分与帧无关，可预计算成 map；采样用 4 次全帧 fancy-index，opencv 已在依赖中却未用 cv2.remap。预计数倍。
-- **P2-2 每帧 ComputeParams 全量重建**: `manager.py:536-537` 每帧 `dict(self.gyro.quaternions)` 全量拷贝（6000 项 × 900 帧 ≈ 540 万次条目拷贝）+ fovs/camera_matrix 每帧再拷。渲染开始前构建一次，循环内只更新逐帧量。
-- **P2-3 frame_transform 逐行循环向量化**: 每行 slerp + 3×3 求逆，批量插值 + 批量求逆，预计 5-10×（07 报告只做到 1.75×）。
-- **P2-4 fov_iterative 排序缓存**: `fov_iterative.py:133-134` 每帧两次全量 `sorted()` 且不传预排序 keys——frame_transform 修过的同款 bug 在此复发，一行修复。
-- **P2-5 渲染流水线**: demux→decode→callback→encode 单线程；YUV→rgb24→YUV 双重色彩转换。生产者/消费者线程 + 保持 YUV 处理是后话。
+- **P2-1 cv2.remap 采样 [x]（2026-08-15）**: `cpu_undistort.py:202` 每帧重建 np.mgrid 全坐标网格；畸变部分与帧无关，可预计算成 map；采样用 4 次全帧 fancy-index，opencv 已在依赖中却未用 cv2.remap。预计数倍。→ 实测采样 333→4 ms（81×），GoPro 1280×1120 端到端 2.0×（见进度日志 2026-08-15）。
+- **P2-2 每帧 ComputeParams 全量重建 [x]（2026-08-15 批次）**: `manager.py:536-537` 每帧 `dict(self.gyro.quaternions)` 全量拷贝（6000 项 × 900 帧 ≈ 540 万次条目拷贝）+ fovs/camera_matrix 每帧再拷。渲染开始前构建一次，循环内只更新逐帧量。→ `render()` 里 `render_cp = _build_compute_params()` 一次复用（省每帧 ~25k 条目拷贝）。
+- **P2-3 frame_transform 逐行循环向量化 [x]（2026-10-26，`13acc81`）**: 每行 slerp + 3×3 求逆 → `compute_row_matrices` 批量化（quat→matrix + 批量 LAPACK 求逆）+ `ComputeParams.quat_lookup_table()` 缓存。稳态 23.4→5.8 ms/帧（3000 keys，4×；20k keys 合成场景 72×），与旧循环逐位一致（`tests/test_frame_transform_rs_batch.py` 钉住）。
+- **P2-4 fov_iterative 排序缓存 [x]（2026-08-15 批次）**: `fov_iterative.py:133-134` 每帧两次全量 `sorted()` 且不传预排序 keys——frame_transform 修过的同款 bug 在此复发，一行修复。
+- **P2-5 渲染流水线 [x]（三段线程，2026-08-15 批次）**: demux→decode→stabilize→encode 单线程 → `ffmpeg_processor.process_frames` 三段线程流水线（decode‖stabilize‖encode，端到端 0.94→1.48 fps）。YUV→rgb24→YUV 双重色彩转换归 C-02（原生位深管线），不在此项。~~map(N+1) 与 remap(N) 跨帧软件流水线~~ 2026-10-26 复审：P2-3 落地后 map 仅 ~6 ms/帧 vs remap 数百 ms，跨帧流水线收益缩到 ~1-2%，不再单独立项；帧内并行经 P2-9 实测为带宽束缚负结果，同撤。
+- **P2-6 全局快门 map 链 f64→f32** [x]（2026-10-26）: P2-3/审查第 2 项后 RS 路径已保 f32，但 `cpu_undistort.py` 里 `matrix_count <= 1` 的全局快门路径仍把 matrices cast 回 f64，整条 `_apply_matrix`→`_rotate_and_distort` 链跑 f64——上游本来就是 f32。**落地**：`np.asarray(transform.matrices, dtype=np.float32)` 一行改策略（RS 零拷贝不受影响，单矩阵路径 (1,14) 小转换）。实测 1080p map 链 106.7→60.8 ms（**1.8×**）、峰值 114→58 MB（**减半**，tracemalloc）；8 个畸变模型 distort/undistort 全部 f32 保真（程序化核查，无静默升 f64）；全局快门渲染 vs 显式 f64 参照 max diff=0（渐变帧），RS 路径既有 f32 钉子测试全过；GPU parity（identity 逐位断言）与 golden 全过。连带项：`ewa.py` 仍全 f64（`map_jacobian`/`ewa_sample` 入口 astype）——EWA 本就带 10× 代价告警且是 opt-in，f32 化留作独立小项。逐点家族（undistort_points*）**有意保持 f64**：它喂 autosync/zoom/stmap，动它要重验 Rust parity，不在本项范围。
+- **P2-7 map 链分块计算** [x]（2026-10-26，P2 余下唯一大项就此收官）: 审查原案"workspace 缓冲池复用"升级为更彻底的**分块**——每像素独立所以按行切块逐位一致（A/B `array_equal` 钉住），`_MAP_CHUNK_PIXELS = 2^18` 行块预算，trial map + gather + 正式 map + 输入旋转 + 背景模式 + fringe/sentinel 全部进块，非 EWA 路径全帧 src_x/src_y 不再落盘（EWA 因雅可比要整图中央差分保留整图，背景模式推迟到雅可比之后按块应用）。**实测峰值：4K RS 846→179 MB（-79%）、4K 全局 406→168 MB、1080p 102→49 MB；时间反而更快**——块临时量落 L2/L3，1080p 同进程 A/B 98-112→81-84 ms（-15~25%）、4K RS 1524→1297 ms（-15%）。与 P2-9 分带**并行**的差别：那是同样的字节排到多线程（带宽束缚，零收益），这是把字节切进缓存（ fewer misses，双赢）。审查原案"out= 逐段复用"没做——分块已把峰值砍到位，缓冲池的复杂度不值得再加。
+- **P2-8 GPU backend 每帧重建** [x]（低风险档，2026-10-26）: `backend.py` 每帧 build_undistort_shader 全量拼串 + sha256 + 7×`create_buffer_with_data` + tobytes() 双重拷贝 + bind group 重建。**落地**：shader 字符串缓存（按 model/lens/scalar_type）、全部缓冲持久化按尺寸缓存 + `queue.write_buffer` 逐帧填内容（省 tobytes 拷贝，ndarray 直传）、bind group 按 (pipeline + 缓冲身份) 缓存。实测 256² 11.9→7.8 ms（**-34%**）、512² 38.0→30.4 ms（**-20%**，lavapipe——软件计算占比大，真硬件上 Python 开销占比更高，相对收益更大）。**两个坑**：① `create_buffer` 出来的显存是垃圾，coeffs/mesh/drawing 这些只有首建写入的缓冲必须 `write_buffer` init（identity 测试 max diff 254 抓出来的）；② `write_buffer` 需要 COPY_DST usage、且拒收零长数据。**staging 乒乓有意不做**：API 契约是调用即返回第 N 帧像素，map 必须当帧完成，双 staging 只添状态——台账原估"map_async 乒乓"据此撤销。高收益档（u32 打包上传，4× 带宽）仍开放。
+- **P2-9 帧内分带并行** [x]（负结果，已回退，2026-10-26）: 实现了逐行分带 + ThreadPoolExecutor（每像素独立、分带逐位一致，tests 钉过 array_equal），A/B 实测 1080p 端到端 **61 vs 62 ms——零收益**，回退。根因是前提错了：审查假设"numpy ufunc 单线程→分带近线性"，实测本机纯流式 4K 尺寸 numpy 操作（multiply/add/sqrt 链，33 MB 数组）8 线程只有 **1.10x**——单线程已打满内存带宽，map 链正是这类带宽束缚的流式操作，多线程只会重新排队等同一根内存总线。教训有二：① cProfile 只测主线程，分带版在 profile 里"变快"是 worker 线程时间被隐藏的假象，A/B 必须同进程裸跑；② 带宽束缚的代码，并行容量应该花在**减少搬运字节数**（P2-7 临时量复用）而不是把同样的字节排到更多线程上。这与 2026-08-16 的游程分带负结果（那次死于逐调用开销）是两个不同的死因，但结论同向：CPU map 链的下一步是省流量，不是加线程。
+- **P2-10 编码器速度/质量旋钮** [x]（2026-10-26）: `create_output` 加 `encoder_preset`/`crf` 参数，经 `add_stream(options=...)` 透传给编码器；按编码器能力表放行（preset: x264/x265/svt-av1，crf: 加 aom），不支持的丢弃并告警而不是让 avcodec_open2 整个失败；crf>0 时显式 bit_rate 让位（混用会让部分编码器退回 ABR）。CLI `--encoder-preset`/`--crf`（`--preset` 已被预设文件占用）→ render_options → manager 全链接线；`main()` 拆出 `build_parser()` 顺带让 CLI 参数可测。**坑**：settings 加载原来内联在 main() 的 add_argument 之间，拆分时误挪成 import 时加载，test_cli_settings 的 monkeypatch（patch 后调 main）当场抓包——恢复为每 main() 调用加载。实测 CRF 生效（x264 统计行出现 Avg QP）。
 
 ## P3 — 数值与 GPU 遗留（穿插进行）
 
@@ -148,7 +153,11 @@ python -m pygyroflow ..\GX010045.MP4 -o out.mp4 --smoothness 0.5   # 真实视�
 | 2026-08-16 | **P3-3 GPU 真机验证完成（Intel UHD 630 / Vulkan）** | 用户确认本机有 UHD 630，安装 wgpu 0.32 后真机调试:
   ① 管线此前"全零输出"在真机上表现为**强度减半**（127 vs 255）——逐阶段隔离（单点/梯度/交替像素探针 + 隔离 shader 复算）定位第四个根因: **`safe_area_rect` 默认 (0,0,0,0)，而 shader 的 `draw_safe_area` 对区外像素 ×0.5**（预览调光功能），只有 (0,0) 精确、其余全半——与症状完全吻合; 修复: frame_transform 设全帧安全区。
   ② 顺带给 WGSL override 加 `@id(100..103)`（spec 常量绑定）。
-  **结果**: identity 逐位一致（max diff 0）、鱼眼 ≤2 灰度、真实 GoPro RS 变换 ≤8/255；**GPU 6.5×/帧（78 vs 505ms）、端到端渲染 2.4×（3.52 vs 1.48 fps）**，音频完整，质量与 CPU 渲染等价。测试重写为真机断言（2 个新测试，xfail 移除）→ **236 passed**。GPU 保持 opt-in（--gpu） |
+  **结果**: identity 逐位一致（max diff 0）、鱼眼 ≤2 灰度、真实 GoPro RS 变换 ≤8/255；**GPU 6.5×/帧（78 vs 505ms）、端到端渲染 2.4×（3.52 vs 1.48 fps）**，音频完整，质量与 CPU 渲染等价。测试重写为真机断言（2 个新测试，xfail 移除）→ **236 passed**。GPU 保持 opt-in（--gpu）
+| 2026-10-26 | **性能审查 + P2-3 落地（审查第 1、2 项，`13acc81`）** | 全链审查量化五个点（P2-6~P2-10 + P2-7 前身），第 1 项（P2-3）与第 2 项（RS gather 保 f32 + 条件列裁剪 + distort_points dtype 保真）当日落地。内存收益实测仅 912→846 MB（-7%，tracemalloc）——gather 不是 4K RS 峰值主体，两次 map 的临时量链才是（转 P2-7）。意外收获：揪出 HEAD 上的假阴性测试（oob paint 无亚像素容差，f32 矩阵舍入使 y=-9.5e-7 的 row 0 被涂黑，f64 双路径一起错、diff=0 掩盖缺陷），已修为只 paint `~valid`（贴上游 clamp 语义）。基准教训：本机有 swap，ru_maxrss 增量口径不可信，内存对比用 tracemalloc |
+| 2026-10-26 | **P2-6 落地：全局快门 map 链 f64→f32** | `cpu_undistort.py` 一行改 dtype 策略（`np.asarray(..., dtype=np.float32)`，RS 零拷贝不变）。实测 1080p map 链 106.7→60.8 ms（1.8×）、峰值内存 114→58 MB 减半；8 模型 f32 保真程序化核查、全局快门 vs f64 参照 max diff=0、GPU identity parity 仍逐位、golden 全过、全量 pytest 通过。台账新增 P2-7~P2-10，P2-5 跨帧流水线子项复审撤销，进度日志补 2026-10-26 审查条目 |
+| 2026-10-26 | **P2-10 + P2-8 落地、P2-9 负结果回退** | P2-10：encoder_preset/crf 全链接线（处理器能力表 + CLI `--encoder-preset`/`--crf` + manager 透传），CRF 生效实测（x264 Avg QP 出现在统计行）；拆出 `build_parser()` 时误挪 settings 加载时机，被 test_cli_settings 当场抓住，恢复每 main() 加载。P2-8：backend 持久缓冲 + write_buffer + shader/bind group 缓存，256² 11.9→7.8 ms、512² 38.0→30.4 ms（lavapipe）；两个坑：未初始化显存必须 init（identity 测试 diff 254 抓出）、write_buffer 要 COPY_DST 且拒收空数据；staging 乒乓因 API 同步契约撤销。P2-9：分带并行逐位一致但 A/B 零收益（61 vs 62 ms）——纯流式 numpy 8 线程 1.10x，单线程已打满内存带宽，回退；cProfile 看不到 worker 线程时间的假象记入教训。剩余：P2-7（临时量复用，地位因带宽束缚上升） |
+| 2026-10-26 | **P2-7 落地：map 链分块计算，P2 收官** | 按行块（2^18 px 预算）顺序计算 trial/gather/正式 map + 输入旋转 + 背景模式 + fringe/sentinel；每像素独立故逐位一致（A/B array_equal）。峰值 4K RS 846→179 MB（-79%）、4K 全局 406→168、1080p 102→49；时间同进程 A/B 反降 15-25%（块临时量缓存驻留）。EWA 路径整图保留（雅可比要跨行差分），背景模式推迟到雅可比后按块应用。审查第 2 项的 -7% 之谜就此解完：两次 map 的"临时量链"被分块整体消掉，不再需要缓冲池。P2 台账 10 项全部闭环（8 落地 1 撤销 1 负结果） | |
 
 ### 真实视频效果验证与 frame_transform 关键修复（2026-08-14）
 
@@ -462,6 +471,24 @@ python -m pygyroflow ..\GX010045.MP4 -o out.mp4 --smoothness 0.5   # 真实视�
 - 采样半径上限 `MAX_RADIUS=6`（13×13），上游无上限；超大缩小采样时被截断（仅超限时）
 - 每 tap 的边界处理与整块 gather 让向量化版本比"逐像素只跑自己的框"多算约 1.4-2 倍
 - 未做 float32 累加（保持 float64 以维持常数还原的严格相等与标量对照的紧容差）——若将来要提速，这是第一刀
+
+
+## 2026-10-26 性能审查：量化五点、落地两项、台账重整
+
+**审查方法**：cProfile + tracemalloc 对 4K RS / 1080p 全局快门两个场景各跑一轮，绝对值打折（审查机 8 核/8GB 有 swap 残留，偏悲观），比值与字节数可信。结论进 P2 台账（P2-6~P2-10，P2-5 的跨帧流水线子项复审后撤销）。
+
+**已落地（`13acc81`）**：
+
+1. **审查第 1 项 → P2-3**：`compute_row_matrices` 批量化。原实现每输出行做一次 dict bisect + slerp + 3×3 求逆（4K RS 2160 行/帧）；批量后 quat 查表 + `Rotation.from_quat` 批量 + `np.linalg.inv` 批量 LAPACK。稳态 23.4→5.8 ms/帧。逐位一致不是"容差内一致"——`tests/test_frame_transform_rs_batch.py` 存了一份旧循环的逐行转写做 exact 对照，这是后续动这段代码时的安全网。渲染循环另加 `ComputeParams.quat_lookup_table()`，把 (keys, xyzw) 表的构建从每帧一次降到每 params 快照一次。
+2. **审查第 2 项**：RS gather 保 f32 + 条件列裁剪（IBIS 未激活只 gather 0:9 列）+ `distort_points` dtype 保真（输入 f32 就在 f32 算，不再偷偷升 f64）。**内存收益只有 -7%（912→846 MB）**——审查时的 929 MB 估算把 gather 当成了峰值主体，实测两次 map 的全帧临时量链才是大头。教训记下：字节数可以纸上推，峰值不行，峰值要 tracemalloc。
+
+**意外收获——假阴性测试**：gather 保 f32 后 `oob paint` 测试挂了。排查发现 paint 逻辑原先把"坐标越界"也涂黑，且无亚像素容差：f32 矩阵的舍入让 row 0 的 map 落在 y=-9.5e-7，恰被涂黑。HEAD 上 f64 双路径一起错、diff=0，测试照样绿——典型的"实现和测试同一个错法互相印证"。修法：paint 只保留 `~valid`（无效像素），坐标越界交给 BORDER_REPLICATE（贴上游 clamp 语义），f32/f64 两路径各自与参照核对。
+
+**台账复审更正**：
+- 审查初稿第 5 项"map(N+1) 与 remap(N) 软件流水线可近 2x"**作废**——它写成时 map 还是 23 ms 量级，P2-3 落地后 map ~6 ms vs remap 数百 ms，收益缩到 ~1-2%。帧内分带（原 P2-9 方向）后续实测也是负结果，见 P2-9 条目——map 链是带宽束缚，出路在省流量（P2-7）不是加线程。
+- 2026-08-16 的"RS 分带负结果"与 P2-9 的分带并行当时判断"不是一回事"——判断本身没错（一个死于逐调用开销，一个死于带宽），但两条负结果同向：CPU map 链上调度类的优化都死了，活着的是字节搬运的削减。
+
+**后续顺序**：P2-6（f32 链，✓）→ P2-10（编码器旋钮，✓）→ P2-8 低风险档（✓）→ P2-9（✗ 负结果已回退）→ P2-7（内存复用，余下唯一大项，且因带宽束缚其地位上升——省临时量同时省时间与峰值内存）。C-02 的 10-bit 折叠不在 P2 排期里，归 09 台账的位深管线项。
 
 
 
