@@ -48,6 +48,16 @@ class WgpuBackend:
         self._device: object | None = None
         self._queue: object | None = None
         self._pipeline_cache: dict[str, object] = {}
+        # Per-frame work used to rebuild everything from scratch: the full
+        # shader string + sha256, seven GPU buffer allocations, tobytes()
+        # copies, and a bind group. Only the *contents* change per frame —
+        # the buffers are keyed by size and refilled with queue.write_buffer.
+        # Rendering one clip touches one size per kind, so the caches stay
+        # tiny; the caps are a guard against unbounded growth across sizes
+        # (same pattern as _GRID_CACHE in cpu_undistort).
+        self._shader_code_cache: dict[tuple, str] = {}
+        self._buffer_cache: dict[tuple, object] = {}
+        self._bind_group_cache: dict[tuple, object] = {}
         self._initialized: bool = False
         self._available: Optional[bool] = None
         self._force_fallback: bool = force_fallback
@@ -234,13 +244,19 @@ class WgpuBackend:
         out_h = kernel_params.output_height
         out_w = kernel_params.output_width
 
-        # Build the shader.
-        shader_code = build_undistort_shader(
-            distortion_model_wgsl=distortion_model_wgsl,
-            digital_lens_wgsl=digital_lens_wgsl,
-            use_buffer_input=True,
-            scalar_type=scalar_type,
-        )
+        # Build the shader (cached: the source only changes with the model).
+        shader_key = (distortion_model_wgsl, digital_lens_wgsl, scalar_type)
+        shader_code = self._shader_code_cache.get(shader_key)
+        if shader_code is None:
+            shader_code = build_undistort_shader(
+                distortion_model_wgsl=distortion_model_wgsl,
+                digital_lens_wgsl=digital_lens_wgsl,
+                use_buffer_input=True,
+                scalar_type=scalar_type,
+            )
+            if len(self._shader_code_cache) > 16:
+                self._shader_code_cache.clear()
+            self._shader_code_cache[shader_key] = shader_code
 
         # Pipeline constants matching WGSL @id overrides.
         constants = {}
@@ -249,73 +265,151 @@ class WgpuBackend:
 
         pipeline = self._get_or_create_pipeline(shader_code, constants)
 
-        # Create GPU buffers.
-        in_bytes = padded.tobytes()
-        out_bytes = np.zeros((out_h, out_w, max(channels, 1)), dtype=np.float32).tobytes()
+        def persistent_buffer(kind: str, nbytes: int, usage, init=b""):
+            """Return a cached GPU buffer for (kind, nbytes), creating it on
+            first use. Per-frame variation goes through queue.write_buffer,
+            not through a new allocation. Sizes are exact — a binding's
+            default size is the whole buffer, so rounding up here would
+            change what the shader sees. *init* must cover the constant
+            contents at creation: an unwritten GPU buffer is garbage, and
+            several bindings here never get per-frame writes."""
+            key = (kind, nbytes)
+            buf = self._buffer_cache.get(key)
+            if buf is None:
+                buf = self._device.create_buffer(size=nbytes, usage=usage)
+                if init:
+                    # write_buffer rejects zero-length data, and buffers
+                    # written per-frame don't need an init anyway.
+                    self._queue.write_buffer(buf, 0, init)
+                if len(self._buffer_cache) > 32:
+                    self._buffer_cache.clear()
+                self._buffer_cache[key] = buf
+            return buf
+
+        # Contents change per frame; the allocations do not.
         params_bytes = kernel_params.to_bytes()
-        mat_bytes = matrices.astype(np.float32).tobytes()
+        in_bytes = padded.nbytes
+        out_floats = (out_h, out_w, max(channels, 1))
+        out_bytes = int(np.prod(out_floats)) * 4
+        mat_bytes = matrices.nbytes if matrices.dtype == np.float32 else matrices.astype(np.float32).nbytes
 
-        buf_input = self._device.create_buffer_with_data(
-            data=in_bytes,
-            usage=wgpu.BufferUsage.STORAGE,
+        buf_input = persistent_buffer(
+            "input", in_bytes,
+            wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_DST,
         )
-        buf_output = self._device.create_buffer_with_data(
-            data=out_bytes,
-            usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_SRC,
+        # Zero-init once at allocation (the shader overwrites every output
+        # pixel, but start clean the same way create_buffer_with_data did).
+        buf_output = persistent_buffer(
+            "output", out_bytes,
+            wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_SRC
+            | wgpu.BufferUsage.COPY_DST,
+            init=b"\x00" * out_bytes,
         )
-        buf_params = self._device.create_buffer_with_data(
-            data=params_bytes,
-            usage=wgpu.BufferUsage.UNIFORM,
+        buf_params = persistent_buffer(
+            "params", len(params_bytes),
+            wgpu.BufferUsage.UNIFORM | wgpu.BufferUsage.COPY_DST,
         )
-        buf_matrices = self._device.create_buffer_with_data(
-            data=mat_bytes,
-            usage=wgpu.BufferUsage.STORAGE,
+        buf_matrices = persistent_buffer(
+            "matrices", mat_bytes,
+            wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_DST,
         )
 
-        # Coefficients buffer (interpolation lookup table).
+        # Coefficients buffer (interpolation lookup table) — constant across
+        # frames for the default table; custom tables allocate per call.
+        # Upload as float32 (the size AND contents the shader binds).
         if coeffs is None:
             from pygyroflow.gpu.coeffs_table import COEFFS
             coeffs = COEFFS
-        buf_coeffs = self._device.create_buffer_with_data(
-            data=coeffs.astype(np.float32).tobytes(),
-            usage=wgpu.BufferUsage.STORAGE,
-        )
+        coeffs_f32 = np.ascontiguousarray(coeffs, dtype=np.float32)
+        if coeffs is COEFFS:
+            buf_coeffs = persistent_buffer(
+                "coeffs", coeffs_f32.nbytes,
+                wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_DST,
+                init=memoryview(coeffs_f32),
+            )
+        else:
+            buf_coeffs = self._device.create_buffer_with_data(
+                data=coeffs_f32.tobytes(),
+                usage=wgpu.BufferUsage.STORAGE,
+            )
 
-        # Mesh data buffer.
+        # Mesh data buffer — same policy as coeffs.
         if mesh_data is None:
-            mesh_data = np.zeros(1024, dtype=np.float32)
-        buf_mesh = self._device.create_buffer_with_data(
-            data=mesh_data.astype(np.float32).tobytes(),
-            usage=wgpu.BufferUsage.STORAGE,
-        )
+            buf_mesh = persistent_buffer(
+                "mesh", 1024 * 4,
+                wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_DST,
+                init=b"\x00" * (1024 * 4),
+            )
+        else:
+            mesh_f32 = np.ascontiguousarray(mesh_data, dtype=np.float32)
+            buf_mesh = self._device.create_buffer_with_data(
+                data=mesh_f32.tobytes(),
+                usage=wgpu.BufferUsage.STORAGE,
+            )
 
-        # Drawing buffer (must be at least 16 bytes even if disabled).
+        # Drawing buffer (must be at least 16 bytes even if disabled) — the
+        # empty case is the steady state for renders without overlays.
         if not drawing_bytes or len(drawing_bytes) < 16:
-            drawing_bytes = b"\x00" * 16
-        buf_drawing = self._device.create_buffer_with_data(
-            data=drawing_bytes,
-            usage=wgpu.BufferUsage.STORAGE,
-        )
+            buf_drawing = persistent_buffer(
+                "drawing", 16,
+                wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_DST,
+                init=b"\x00" * 16,
+            )
+        else:
+            buf_drawing = self._device.create_buffer_with_data(
+                data=drawing_bytes,
+                usage=wgpu.BufferUsage.STORAGE,
+            )
 
-        # Staging buffer for CPU readback.
-        staging = self._device.create_buffer(
-            size=len(out_bytes),
-            usage=wgpu.BufferUsage.MAP_READ | wgpu.BufferUsage.COPY_DST,
-        )
+        # Staging buffer for CPU readback. No double-buffering: the API
+        # returns frame N's pixels from call N, so the map has to complete
+        # here either way — a second staging buffer would only add state.
+        out_size = out_bytes
+        staging = self._buffer_cache.get(("staging", out_size))
+        if staging is None:
+            staging = self._device.create_buffer(
+                size=out_size,
+                usage=wgpu.BufferUsage.MAP_READ | wgpu.BufferUsage.COPY_DST,
+            )
+            if len(self._buffer_cache) > 32:
+                self._buffer_cache.clear()
+            self._buffer_cache[("staging", out_size)] = staging
 
-        # Create bind group.
-        bind_group = self._device.create_bind_group(
-            layout=pipeline.get_bind_group_layout(0),
-            entries=[
-                {"binding": 0, "resource": {"buffer": buf_params}},
-                {"binding": 1, "resource": {"buffer": buf_matrices}},
-                {"binding": 2, "resource": {"buffer": buf_coeffs}},
-                {"binding": 3, "resource": {"buffer": buf_mesh}},
-                {"binding": 4, "resource": {"buffer": buf_drawing}},
-                {"binding": 5, "resource": {"buffer": buf_input}},
-                {"binding": 6, "resource": {"buffer": buf_output}},
-            ],
+        # Per-frame contents: upload without intermediate tobytes() copies
+        # (write_buffer accepts anything buffer-compatible).
+        self._queue.write_buffer(buf_input, 0, padded)
+        self._queue.write_buffer(buf_params, 0, kernel_params.to_bytes())
+        if matrices.dtype == np.float32:
+            self._queue.write_buffer(buf_matrices, 0, matrices)
+        else:
+            self._queue.write_buffer(buf_matrices, 0, matrices.astype(np.float32))
+
+        # Bind group: same buffers + same pipeline → reuse it. The key carries
+        # the identities of the per-call buffers (custom coeffs/mesh/drawing
+        # allocate fresh objects each frame) so a cached bind group can never
+        # end up bound to a buffer whose contents were replaced elsewhere.
+        bg_key = (
+            id(pipeline),
+            id(buf_coeffs), id(buf_mesh), id(buf_drawing),
+            in_bytes, out_bytes, mat_bytes,
         )
+        bind_group = self._bind_group_cache.get(bg_key)
+        if bind_group is None:
+            bind_group = self._device.create_bind_group(
+                layout=pipeline.get_bind_group_layout(0),
+                entries=[
+                    {"binding": 0, "resource": {"buffer": buf_params}},
+                    {"binding": 1, "resource": {"buffer": buf_matrices}},
+                    {"binding": 2, "resource": {"buffer": buf_coeffs}},
+                    {"binding": 3, "resource": {"buffer": buf_mesh}},
+                    {"binding": 4, "resource": {"buffer": buf_drawing}},
+                    {"binding": 5, "resource": {"buffer": buf_input}},
+                    {"binding": 6, "resource": {"buffer": buf_output}},
+                ],
+            )
+            if len(self._bind_group_cache) > 16:
+                self._bind_group_cache.clear()
+            self._bind_group_cache[bg_key] = bind_group
 
         # Dispatch compute pass.
         command_encoder = self._device.create_command_encoder()
@@ -329,7 +423,7 @@ class WgpuBackend:
 
         # Copy output to staging buffer for readback.
         command_encoder.copy_buffer_to_buffer(
-            buf_output, 0, staging, 0, len(out_bytes)
+            buf_output, 0, staging, 0, out_size
         )
         self._queue.submit([command_encoder.finish()])
 
