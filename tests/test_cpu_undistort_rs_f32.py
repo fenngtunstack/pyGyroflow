@@ -1,10 +1,12 @@
-"""Rolling-shutter gather stays float32 in cpu_undistort.
+"""The cpu_undistort map chain stays float32.
 
 The RS path gathers a per-pixel (H, W, 14) matrix view; casting the matrix
 stack to float64 first made that array ~929 MB per 4K frame — the main
-reason 4K RS renders OOM on 8 GB machines. The fix keeps the stack's f32
-for matrix_count > 1 (non-RS single-matrix path stays f64, byte-identical)
-and gathers only the columns in use.
+reason 4K RS renders OOM on 8 GB machines. The stack's f32 is kept for
+matrix_count > 1 and only the columns in use are gathered. The single-
+matrix (global shutter) path used to stay f64 for byte-identical output;
+it now runs f32 too, matching upstream's f32 map chain and halving the
+chain's memory traffic.
 
 The reference renders here recompute the map with an explicit f64 cast —
 i.e. the old behaviour — so the production path may drift by at most the

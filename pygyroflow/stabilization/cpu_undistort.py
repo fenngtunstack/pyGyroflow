@@ -50,6 +50,20 @@ CPU_TO_UPSTREAM_INTERPOLATION: dict[int, int] = {
 # KernelParamsFlags::HORIZONTAL_RS (1 << 4)
 _HORIZONTAL_RS_FLAG = 16
 
+# Chunk budget for the map chain (P2-7): rows per chunk ≈ this many output
+# pixels, keeping the chain's intermediates at a few tens of MB regardless
+# of frame size (measured 846 -> 179 MB peak at 4K RS). The per-pixel map is
+# elementwise, so chunking is bit-identical to whole-frame computation.
+_MAP_CHUNK_PIXELS = 1 << 18
+
+# Row-band threading for the map chain was tried here (2026-10-26) and
+# reverted: it is schedule-only and bit-identical, but the chain is memory-
+# bandwidth-bound — a pure streaming 4K-size numpy op scales 1.10x on 8
+# threads on this machine — so end-to-end frame time was a wash, and the
+# concatenate of band outputs gave the traffic back. The parallel capacity
+# is better spent reducing bytes moved (fewer temporaries) than scheduling
+# the same bytes across threads. See P2-9 in docs/08.
+
 _log = logging.getLogger(__name__)
 _ewa_warned = False
 
@@ -291,13 +305,19 @@ def cpu_undistort(
         Stabilized output frame, shape (output_H, output_W, C).
     """
     kp = transform.kernel_params
-    raw_matrices = np.asarray(transform.matrices)
-    matrix_count = len(raw_matrices)
-    # Rolling shutter keeps the stack's float32 through the per-pixel gather
-    # below: casting to f64 made the gathered (H, W, 14) view ~929 MB per 4K
-    # frame — the main OOM driver on 8 GB machines. The single-matrix (global
-    # shutter) path stays f64, so its output remains byte-identical.
-    matrices = raw_matrices.astype(np.float64) if matrix_count <= 1 else raw_matrices
+    # The whole map chain runs in float32, matching upstream (cpu_undistort.rs
+    # converts the rotation to a float matrix and the distortion models take
+    # (f32, f32)). RS keeps its stack's f32 zero-copy through the per-pixel
+    # gather below — casting to f64 there made the gathered (H, W, 14) view
+    # ~929 MB per 4K frame, the main OOM driver on 8 GB machines. The single-
+    # matrix (global shutter) path used to stay f64; the f32 map differs by
+    # <1e-3 px (pinned by test_cpu_undistort_rs_f32.py), invisible after
+    # remap quantization to 1/32-px weights, and roughly halves the chain's
+    # time and memory traffic (measured 106.7 -> 60.8 ms, 114 -> 58 MB peak
+    # per 1080p frame). np.asarray does not copy when the dtype already
+    # matches.
+    matrices = np.asarray(transform.matrices, dtype=np.float32)
+    matrix_count = len(matrices)
     model = model_from_name(transform.distortion_model_name)
 
     out_w = kp.output_width
@@ -327,8 +347,8 @@ def cpu_undistort(
     # center), mirroring upstream undistort_coord. The plain grid is cached
     # per size — it is identical for every frame.
     ys, xs = _coordinate_grid(out_h, out_w)
-    xs = xs + float(kp.translation2d[0])
-    ys = ys + float(kp.translation2d[1])
+    xs += float(kp.translation2d[0])
+    ys += float(kp.translation2d[1])
 
     # Lens correction blend: mix between fully corrected and uncorrected
     # output positions when lens_correction_amount < 1.
@@ -349,43 +369,6 @@ def cpu_undistort(
         xs = np.where(ok, new_x * (1.0 - lca) + xs * lca, xs)
         ys = np.where(ok, new_y * (1.0 - lca) + ys * lca, ys)
 
-    # Matrix selection. Global shutter: the single matrix. Rolling shutter:
-    # trial-map every pixel with the center matrix, estimate each pixel's
-    # source line, then gather that line's matrix per pixel (upstream
-    # ``undistort_coord`` semantics).
-    horizontal = bool(kp.flags & _HORIZONTAL_RS_FLAG)
-    # IBIS active flag from the small (N, 14) stack — checking the gathered
-    # per-pixel array costs a full extra pass over ~100 MB.
-    ibis_any = matrix_count > 0 and bool(np.any(matrices[:matrix_count, 9:14] != 0.0))
-
-    if matrix_count > 1:
-        center = matrices[matrix_count // 2]
-        trial_x, trial_y, trial_valid = _rotate_and_distort(xs, ys, center, kp, model, ibis_active=ibis_any)
-
-        if horizontal:
-            est = np.rint(trial_x)
-            fallback = xs
-        else:
-            est = np.rint(trial_y)
-            fallback = ys
-        est = np.where(trial_valid, est, fallback)
-        idx_map = np.clip(est, 0, matrix_count - 1).astype(np.int32)
-
-        # Gather only the columns in use — 9 for the plain matrix, 14 with
-        # IBIS/OIS active. At 4K the old f64 14-column gather was ~929 MB;
-        # f32 9-column is ~299 MB.
-        cols = 14 if ibis_any else 9
-        m = matrices[:, :cols][idx_map]  # (H, W, cols) per-pixel matrix rows
-        # (Row-band / run-length segmentation was tried here: evaluating
-        # per-run with a scalar matrix to avoid the ~80 MB gather. It is
-        # SLOWER in pure Python — per-call numpy overhead dominates when
-        # rows split into many short runs. The vectorized per-pixel
-        # gather is the optimum for this implementation.)
-    else:
-        m = matrices[0]
-
-    src_x, src_y, valid = _rotate_and_distort(xs, ys, m, kp, model, ibis_active=ibis_any)
-
     # Input rotation (cpu_undistort.rs:483-489): a decoder that delivers
     # already-rotated frames tags them with a rotation, and the map above
     # works in the *stored* orientation — so the coordinates are rotated into
@@ -396,64 +379,126 @@ def cpu_undistort(
     # bounds further down follow the rotated geometry, which is the shape of
     # the frame array this function receives.
     samp_w, samp_h = in_w, in_h
+    rot_cos = rot_sin = 0.0
     if kp.input_rotation != 0.0:
         rotation = math.radians(kp.input_rotation)
-        cos_r = math.cos(rotation)
-        sin_r = math.sin(rotation)
-        samp_w = int(round(abs(cos_r * in_w - sin_r * in_h)))
-        samp_h = int(round(abs(sin_r * in_w + cos_r * in_h)))
-        dx = src_x - in_w / 2.0
-        dy = src_y - in_h / 2.0
-        src_x = cos_r * dx - sin_r * dy + samp_w / 2.0
-        src_y = sin_r * dx + cos_r * dy + samp_h / 2.0
+        rot_cos = math.cos(rotation)
+        rot_sin = math.sin(rotation)
+        samp_w = int(round(abs(rot_cos * in_w - rot_sin * in_h)))
+        samp_h = int(round(abs(rot_sin * in_w + rot_cos * in_h)))
 
-    # EWA needs the Jacobian of this map, and it has to be measured before the
-    # background-mode extension below: a repeated or mirrored region is flat,
-    # which would collapse the ellipse into its degenerate case.  Upstream
-    # differentiates the mapping analytically-ish (forward differences at the
-    # pixel); here the map is already materialised, so central differences of
-    # the same map give the same thing for free.
-    ewa_jac = None
-    if int(interpolation) in EWA_FILTERS:
-        ewa_jac = map_jacobian(src_x, src_y, valid)
+    ewa_active = int(interpolation) in EWA_FILTERS
 
-    # Background modes (upstream semantics: repeat clamps to a 3px margin,
-    # mirror reflects around it)
-    bg_mode = kp.background_mode
-    if bg_mode == 1:  # Edge repeat
-        src_x = np.clip(src_x, 3.0, max(3.0, in_w - 3.0))
-        src_y = np.clip(src_y, 3.0, max(3.0, in_h - 3.0))
-    elif bg_mode == 2:  # Edge mirror
-        rx = np.rint(src_x)
-        ry = np.rint(src_y)
-        width3 = in_w - 3.0
-        height3 = in_h - 3.0
-        src_x = np.where(rx > width3, width3 - (rx - width3), src_x)
-        src_x = np.where(rx < 3.0, 6.0 - rx, src_x)
-        src_y = np.where(ry > height3, height3 - (ry - height3), src_y)
-        src_y = np.where(ry < 3.0, 6.0 - ry, src_y)
+    # Chunked map computation (P2-7): every pixel's map depends only on its
+    # own coordinates, so processing horizontal row chunks is bit-identical
+    # to whole-frame while the chain's intermediates shrink by the chunk
+    # count — 846 -> 179 MB peak at 4K RS. This is bytes *resident*, not
+    # parallelism: the chain is memory-bandwidth-bound, so chunking reuses
+    # the same total traffic in cache-sized slices instead of streaming it.
+    src_x = src_y = valid = None
+    if ewa_active:
+        # EWA's Jacobian needs the whole map materialised (central
+        # differences cross row boundaries).
+        src_x = np.empty((out_h, out_w), dtype=np.float32)
+        src_y = np.empty_like(src_x)
+        valid = np.empty((out_h, out_w), dtype=bool)
+    else:
+        map_x = np.empty((out_h, out_w), dtype=np.float32)
+        map_y = np.empty_like(map_x)
+        valid = np.empty((out_h, out_w), dtype=bool)
 
-    # Sampling via cv2.remap (C implementation, ~80x faster than the numpy
-    # gather). Semantic parity with the previous bilinear sampler:
-    #  - the last row/column is sampled with edge replication: coordinates
-    #    in [dim-1, dim) clamp to dim-1-eps so INTER_LINEAR returns the
-    #    exact edge pixel;
-    #  - invalid pixels (w <= 0, r_limit, non-converged undistort) and
-    #    out-of-frame coordinates fall outside and take the constant
-    #    border value (the background colour).
-    import cv2
+    # Matrix selection constants. Rolling shutter: trial-map every pixel
+    # with the center matrix, estimate each pixel's source line, then gather
+    # that line's matrix per pixel (upstream ``undistort_coord`` semantics).
+    horizontal = bool(kp.flags & _HORIZONTAL_RS_FLAG)
+    # IBIS active flag from the small (N, 14) stack — checking the gathered
+    # per-pixel array costs a full extra pass over ~100 MB.
+    ibis_any = matrix_count > 0 and bool(np.any(matrices[:matrix_count, 9:14] != 0.0))
+    cols = 14 if ibis_any else 9
+    center = matrices[matrix_count // 2] if matrix_count > 1 else None
 
-    map_x = src_x.astype(np.float32)
-    map_y = src_y.astype(np.float32)
-
-    fringe_x = (map_x >= samp_w - 1) & (map_x < samp_w)
-    map_x[fringe_x] = np.float32(samp_w - 1) - np.float32(1e-4)
-    fringe_y = (map_y >= samp_h - 1) & (map_y < samp_h)
-    map_y[fringe_y] = np.float32(samp_h - 1) - np.float32(1e-4)
-
+    chunk_rows = max(1, _MAP_CHUNK_PIXELS // out_w)
     sentinel = np.float32(-1e5)
-    map_x = np.where(valid, map_x, sentinel)
-    map_y = np.where(valid, map_y, sentinel)
+    for r0 in range(0, out_h, chunk_rows):
+        r1 = min(r0 + chunk_rows, out_h)
+        s = slice(r0, r1)
+        xb = xs[s]
+        yb = ys[s]
+
+        if center is not None:
+            trial_x, trial_y, trial_valid = _rotate_and_distort(
+                xb, yb, center, kp, model, ibis_active=ibis_any)
+            if horizontal:
+                est = np.rint(trial_x)
+                fallback = xb
+            else:
+                est = np.rint(trial_y)
+                fallback = yb
+            est = np.where(trial_valid, est, fallback)
+            idx_map = np.clip(est, 0, matrix_count - 1).astype(np.int32)
+            # Gather only the columns in use — 9 for the plain matrix, 14
+            # with IBIS/OIS active. Per chunk this is ~1/32 of the frame:
+            # whole-frame it was ~299 MB at 4K (f64 14-column: ~929 MB, the
+            # old OOM driver). (Run-length segmentation instead of the
+            # gather was tried in 2026-08: SLOWER — per-call numpy overhead
+            # dominates when rows split into short runs. Chunking keeps the
+            # same vectorized ops, just on row slices.)
+            m = matrices[:, :cols][idx_map]
+        else:
+            m = matrices[0]
+
+        src_xb, src_yb, valid_b = _rotate_and_distort(
+            xb, yb, m, kp, model, ibis_active=ibis_any)
+
+        if rot_cos or rot_sin:
+            dx = src_xb - in_w / 2.0
+            dy = src_yb - in_h / 2.0
+            src_xb = rot_cos * dx - rot_sin * dy + samp_w / 2.0
+            src_yb = rot_sin * dx + rot_cos * dy + samp_h / 2.0
+
+        if ewa_active:
+            # Map stored for the whole-frame Jacobian; background modes run
+            # after it (they flatten regions, which would collapse the
+            # ellipse — see below).
+            src_x[s] = src_xb
+            src_y[s] = src_yb
+            valid[s] = valid_b
+            continue
+
+        # Background modes (upstream semantics: repeat clamps to a 3px
+        # margin, mirror reflects around it)
+        bg_mode = kp.background_mode
+        if bg_mode == 1:  # Edge repeat
+            np.clip(src_xb, 3.0, max(3.0, in_w - 3.0), out=src_xb)
+            np.clip(src_yb, 3.0, max(3.0, in_h - 3.0), out=src_yb)
+        elif bg_mode == 2:  # Edge mirror
+            rx = np.rint(src_xb)
+            ry = np.rint(src_yb)
+            width3 = in_w - 3.0
+            height3 = in_h - 3.0
+            src_xb = np.where(rx > width3, width3 - (rx - width3), src_xb)
+            src_xb = np.where(rx < 3.0, 6.0 - rx, src_xb)
+            src_yb = np.where(ry > height3, height3 - (ry - height3), src_yb)
+            src_yb = np.where(ry < 3.0, 6.0 - ry, src_yb)
+
+        # Sampling map for cv2.remap. Semantic parity notes:
+        #  - the last row/column is sampled with edge replication:
+        #    coordinates in [dim-1, dim) clamp to dim-1-eps so INTER_LINEAR
+        #    returns the exact edge pixel;
+        #  - invalid pixels (w <= 0, r_limit, non-converged undistort) get
+        #    the sentinel coordinate and fall outside, taking the constant
+        #    border value.
+        map_xb = map_x[s]
+        map_yb = map_y[s]
+        np.copyto(map_xb, src_xb)
+        np.copyto(map_yb, src_yb)
+        fringe_x = (map_xb >= samp_w - 1) & (map_xb < samp_w)
+        map_xb[fringe_x] = np.float32(samp_w - 1) - np.float32(1e-4)
+        fringe_y = (map_yb >= samp_h - 1) & (map_yb < samp_h)
+        map_yb[fringe_y] = np.float32(samp_h - 1) - np.float32(1e-4)
+        np.copyto(map_xb, sentinel, where=~valid_b)
+        np.copyto(map_yb, sentinel, where=~valid_b)
+        valid[s] = valid_b
 
     if frame.dtype == np.uint8:
         border = tuple(int(np.clip(round(b), 0, 255)) for b in bg_out)
@@ -464,11 +509,42 @@ def cpu_undistort(
     if channels == 1:
         border = border[0]
 
-    if ewa_jac is not None:
-        # EWA (indices 3-6) is not expressible as an OpenCV remap: the kernel
-        # is stretched by the local Jacobian, so it needs its own gather.
+    if ewa_active:
+        # EWA needs the Jacobian of this map, and it has to be measured
+        # before the background-mode extension: a repeated or mirrored
+        # region is flat, which would collapse the ellipse into its
+        # degenerate case. Upstream differentiates the mapping
+        # analytically-ish (forward differences at the pixel); here the map
+        # is already materialised, so central differences of the same map
+        # give the same thing for free.
+        ewa_jac = map_jacobian(src_x, src_y, valid)
+        # Background modes, now that the Jacobian is taken.
+        bg_mode = kp.background_mode
+        if bg_mode == 1:
+            for r0 in range(0, out_h, chunk_rows):
+                s = slice(r0, min(r0 + chunk_rows, out_h))
+                np.clip(src_x[s], 3.0, max(3.0, in_w - 3.0), out=src_x[s])
+                np.clip(src_y[s], 3.0, max(3.0, in_h - 3.0), out=src_y[s])
+        elif bg_mode == 2:
+            width3 = in_w - 3.0
+            height3 = in_h - 3.0
+            for r0 in range(0, out_h, chunk_rows):
+                s = slice(r0, min(r0 + chunk_rows, out_h))
+                rx = np.rint(src_x[s])
+                ry = np.rint(src_y[s])
+                src_x[s] = np.where(rx > width3, width3 - (rx - width3), src_x[s])
+                src_x[s] = np.where(rx < 3.0, 6.0 - rx, src_x[s])
+                src_y[s] = np.where(ry > height3, height3 - (ry - height3), src_y[s])
+                src_y[s] = np.where(ry < 3.0, 6.0 - ry, src_y[s])
+        # EWA (indices 3-6) is not expressible as an OpenCV remap: the
+        # kernel is stretched by the local Jacobian, so it needs its own
+        # gather.
         _warn_ewa_cost_once()
         return ewa_sample(frame, src_x, src_y, ewa_jac, valid, int(interpolation), border)
+
+    # Sampling via cv2.remap (C implementation, ~80x faster than the numpy
+    # gather it replaced).
+    import cv2
 
     interp_flags = {
         0: cv2.INTER_LINEAR,
