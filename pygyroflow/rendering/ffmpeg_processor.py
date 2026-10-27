@@ -97,14 +97,18 @@ _YUV10_SUBSAMPLE: dict[str, tuple[int, int]] = {
 }
 
 
-def _rgb16_to_yuv_planes(img: np.ndarray, pix_fmt: str) -> av.VideoFrame:
+def _rgb16_to_yuv_planes(
+    img: np.ndarray, pix_fmt: str, matrix: str = "709"
+) -> "av.VideoFrame":
     """Stabilized uint16 RGB → a planar 10-bit VideoFrame.
 
     Measured on this ffmpeg build (libswscale 9.1.100), the implicit
     rgb48le → yuv420p10le conversion collapses 58 luma levels to 9 — the
     depth the whole 10-bit chain preserves would be lost in the last step.
-    So the 10-bit path converts via the ported pixel_formats Rec709 matrix
+    So the 10-bit path converts via the ported pixel_formats matrix
     (limited range) and writes the planes directly, bypassing swscale.
+    *matrix* selects the derivation constants ("709" or "2020") and must
+    match the source's color tags.
     """
     import av
 
@@ -117,7 +121,7 @@ def _rgb16_to_yuv_planes(img: np.ndarray, pix_fmt: str) -> av.VideoFrame:
 
     v = img.astype(np.float64) / 65535.0
     alpha = np.ones((h, w, 1))
-    yuv = rgb_to_yuv(np.concatenate([v, alpha], axis=2), True)
+    yuv = rgb_to_yuv(np.concatenate([v, alpha], axis=2), True, matrix=matrix)
     # 10-bit MPEG limited range: Y 64..940, UV 64..960.
     y = np.rint(yuv[..., 0] * 876.0 + 64.0).clip(0, 1023).astype(np.uint16)
     u = np.rint(yuv[..., 1] * 896.0 + 64.0).clip(0, 1023).astype(np.uint16)
@@ -395,6 +399,20 @@ class FfmpegProcessor(VideoProcessor):
             bits = 8
         self._input_high_bitdepth = bits > 8
 
+        # Source color tags: DJI 10-bit (D-Log M / HLG) is BT.2020-tagged —
+        # the encode-back must use the same matrix and the output file must
+        # carry the tags, or editors read the render with shifted chroma.
+        # Values are ffmpeg AVColor* ints; 2 = UNSPECIFIED.
+        try:
+            cc = self._input_stream.codec_context
+            self._input_color = {
+                "primaries": cc.color_primaries,
+                "trc": cc.color_trc,
+                "matrix": cc.colorspace,
+            }
+        except Exception:
+            self._input_color = None
+
         # Compute fps safely -- some containers report None.
         fps = 30.0
         if self._input_stream.average_rate is not None:
@@ -432,6 +450,22 @@ class FfmpegProcessor(VideoProcessor):
         self._input_info = info
         self._frame_index = 0
         return info
+
+    def _yuv_matrix(self) -> str:
+        """RGB→YUV matrix for the encode-back, from the source's tags.
+
+        BT.2020 (matrix 9 = ncl, 10 = cl, or bt2020 primaries with an
+        unspecified matrix — the modern-player guess) selects the 2020
+        constants; everything else stays 709, ffmpeg's own default for
+        untagged HD+ content.
+        """
+        color = getattr(self, "_input_color", None) or {}
+        matrix = color.get("matrix")
+        if matrix in (9, 10):
+            return "2020"
+        if color.get("primaries") == 9:
+            return "2020"
+        return "709"
 
     def create_output(
         self,
@@ -581,6 +615,23 @@ class FfmpegProcessor(VideoProcessor):
                     "Encoder %s accepted no profile %d; using its default",
                     codec_name, profile,
                 )
+
+        # Color tag propagation: a BT.2020 D-Log M render read as 709 by
+        # the next editor shifts chroma, so real source tags flow to the
+        # output's VUI. UNSPECIFIED (2) is not propagated — writing it
+        # would be inventing metadata the source never had.
+        if sequence is None:
+            color = getattr(self, "_input_color", None) or {}
+            cc = self._output_stream.codec_context
+            try:
+                if color.get("primaries") not in (None, 2):
+                    cc.color_primaries = color["primaries"]
+                if color.get("trc") not in (None, 2):
+                    cc.color_trc = color["trc"]
+                if color.get("matrix") not in (None, 2):
+                    cc.colorspace = color["matrix"]
+            except Exception:
+                log.warning("Could not propagate color tags", exc_info=True)
 
         if crf_active:
             # Constant-quality mode: no bit-rate target alongside CRF.
@@ -752,10 +803,13 @@ class FfmpegProcessor(VideoProcessor):
                         out_pix = self._output_stream.pix_fmt
                         if out_pix in _YUV10_SUBSAMPLE:
                             # 10-bit planar output: convert via the ported
-                            # Rec709 matrix and write planes directly — the
-                            # implicit rgb48le reformat loses most of the
-                            # depth this chain just preserved.
-                            out_frame = _rgb16_to_yuv_planes(item, out_pix)
+                            # matrix (source's — 2020 for D-Log M / HLG) and
+                            # write planes directly — the implicit rgb48le
+                            # reformat loses most of the depth this chain
+                            # just preserved.
+                            out_frame = _rgb16_to_yuv_planes(
+                                item, out_pix, self._yuv_matrix()
+                            )
                         else:
                             out_frame = av.VideoFrame.from_ndarray(
                                 item, format="rgb48le"

@@ -86,6 +86,16 @@ _KG = 1.0 - _KR - _KB
 _US = 1.0 / (2.0 - 2.0 * _KB)
 _VS = 1.0 / (2.0 - 2.0 * _KR)
 
+# BT.2020 constants (ITU-R BT.2020): the 10-bit HDR workflows DJI ships
+# (D-Log M / HLG on Action/Pocket) are BT.2020-container-tagged — encoding
+# them back through the 709 matrix shifts chroma. Beyond upstream's
+# pixel_formats.rs, which only knows 709.
+_KR_2020 = 0.2627
+_KB_2020 = 0.0593
+_KG_2020 = 1.0 - _KR_2020 - _KB_2020
+_US_2020 = 1.0 / (2.0 - 2.0 * _KB_2020)
+_VS_2020 = 1.0 / (2.0 - 2.0 * _KR_2020)
+
 
 def _remap_to_limited(v: NDArray[np.float64], is_y: bool) -> NDArray[np.float64]:
     """0-255 (JPEG/full) → 16-235 (MPEG/limited), in 0..1 units."""
@@ -95,20 +105,27 @@ def _remap_to_limited(v: NDArray[np.float64], is_y: bool) -> NDArray[np.float64]
 
 
 def rgb_to_yuv(
-    v: NDArray[np.float64], is_limited: bool
+    v: NDArray[np.float64], is_limited: bool, matrix: str = "709"
 ) -> NDArray[np.float64]:
-    """Rec709 RGB(A) → YUV(A), last component passed through.
+    """RGB(A) → YUV(A) with the Rec709 or BT.2020 matrix, last component
+    passed through.
 
     *v* is a float array whose last axis holds (R, G, B, A) in 0..1; the
     result has the same shape with (Y, U, V, A) in 0..1. With *is_limited*
     the YUV channels are remapped into MPEG range (16-235 / 16-240).
+    *matrix* selects the derivation constants: ``"709"`` (default —
+    upstream's only matrix) or ``"2020"``.
     """
     v = np.asarray(v, dtype=np.float64)
+    if matrix == "2020":
+        kr, kb, kg, us, vs = _KR_2020, _KB_2020, _KG_2020, _US_2020, _VS_2020
+    else:
+        kr, kb, kg, us, vs = _KR, _KB, _KG, _US, _VS
     r, g, b, a = v[..., 0], v[..., 1], v[..., 2], v[..., 3]
-    y = np.clip(_KR * r + _KG * g + _KB * b, 0.0, 1.0)
-    u = np.clip((-_KR * _US) * r + (-_KG * _US) * g + ((1.0 - _KB) * _US) * b + 0.5,
+    y = np.clip(kr * r + kg * g + kb * b, 0.0, 1.0)
+    u = np.clip((-kr * us) * r + (-kg * us) * g + ((1.0 - kb) * us) * b + 0.5,
                 0.0, 1.0)
-    vv = np.clip(((1.0 - _KR) * _VS) * r + (-_KG * _VS) * g + (-_KB * _VS) * b + 0.5,
+    vv = np.clip(((1.0 - kr) * vs) * r + (-kg * vs) * g + (-kb * vs) * b + 0.5,
                  0.0, 1.0)
     out = np.stack([y, u, vv, np.clip(a, 0.0, 1.0)], axis=-1)
     if is_limited:
