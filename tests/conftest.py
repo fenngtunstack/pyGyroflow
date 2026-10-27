@@ -1,9 +1,33 @@
 """Shared fixtures for pygyroflow test suite."""
 
+import locale
+
 import pytest
 import numpy as np
 from pygyroflow.types.quaternion import Quat64
 from pygyroflow.types.time_types import TimeIMU, TimeQuat
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_call(item):
+    """Keep the numeric locale stable inside every test.
+
+    QApplication.__init__ calls setlocale(LC_ALL, ""), and the system
+    locale then leaks into libav's number formatting — audio encodes in
+    files that run *after* a GUI test fail with a UnicodeDecodeError that
+    masks the real error (localized ffmpeg message vs PyAV's ASCII
+    decoding). create_app restores the locale for its own callers; this
+    wrapper is the class-level net for tests that build Qt objects
+    directly. The wrapper never touches the test result itself.
+    """
+    previous = locale.setlocale(locale.LC_ALL, None)
+    try:
+        return (yield)
+    finally:
+        try:
+            locale.setlocale(locale.LC_ALL, previous)
+        except locale.Error:
+            pass
 
 
 @pytest.fixture
