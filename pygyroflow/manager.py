@@ -2221,8 +2221,12 @@ class StabilizationManager:
                     interp_index, int(Interpolation.Lanczos4)
                 )
                 kp.output_stride = out_w * channels
-                kp.max_pixel_value = 255.0
-                kp.pixel_value_limit = 255.0
+                # 10-bit sources arrive as uint16 (C-02): the shader's
+                # fix_range/readback must scale to the real ceiling, not
+                # quantize them back to 8 bits.
+                max_val = 65535.0 if frame_data.dtype == np.uint16 else 255.0
+                kp.max_pixel_value = max_val
+                kp.pixel_value_limit = max_val
                 kp.pix_element_count = channels
                 kp.bytes_per_pixel = channels
 

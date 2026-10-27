@@ -74,6 +74,19 @@ _PIX_FMT_MAP: dict[str, str] = {
     "mpeg4": "yuv420p",
 }
 
+# 10-bit variants for sources above 8 bits (C-02): a >8-bit source is carried
+# through stabilization as uint16 and must not be quantized back down by the
+# output stage. Codecs without a 10-bit format (dnxhd 8-bit, mpeg4) keep
+# their 8-bit entry — the depth is lost at the encoder, as upstream does.
+_PIX_FMT_MAP_10: dict[str, str] = {
+    "libx264": "yuv420p10le",
+    "libx265": "yuv420p10le",
+    "libaom-av1": "yuv420p10le",
+    "libsvtav1": "yuv420p10le",
+    "libvpx-vp9": "yuv420p10le",
+    "prores_ks": "yuv422p10le",
+}
+
 # ProRes needs an explicit profile: prores_ks defaults to "proxy" (0), which
 # is a quarter-resolution mezzanine — the wrong thing to hand someone who
 # asked for ProRes output.  3 = HQ.
@@ -317,6 +330,19 @@ class FfmpegProcessor(VideoProcessor):
         self._input_stream = video_streams[0]
         self._input_stream.thread_type = "AUTO"
 
+        # Source bit depth (C-02): >8-bit sources are carried through
+        # stabilization as uint16 (rgb48le) instead of being quantized to
+        # 8-bit at decode, and the output stage picks a 10-bit pixel format
+        # so the depth survives to the file.
+        try:
+            bits = max(
+                (comp.bits for comp in self._input_stream.format.components),
+                default=8,
+            )
+        except Exception:
+            bits = 8
+        self._input_high_bitdepth = bits > 8
+
         # Compute fps safely -- some containers report None.
         fps = 30.0
         if self._input_stream.average_rate is not None:
@@ -409,6 +435,8 @@ class FfmpegProcessor(VideoProcessor):
                     codec_name,
                 )
             pix_fmt = _PIX_FMT_MAP.get(codec_name, "yuv420p")
+            if self._input_high_bitdepth:
+                pix_fmt = _PIX_FMT_MAP_10.get(codec_name, pix_fmt)
 
         self._output_codec_name = codec_name
         write_path = path
@@ -575,7 +603,13 @@ class FfmpegProcessor(VideoProcessor):
         fallback_fps = in_info.get("fps", 30.0)
 
         def to_item(frame: av.VideoFrame, seq: int):
-            img = frame.to_ndarray(format="rgb24")
+            # >8-bit sources travel as uint16 (rgb48le): stabilizing in
+            # 8-bit would throw away the very depth the camera recorded
+            # (C-02). PyAV reformats once per frame; swscale handles it.
+            if self._input_high_bitdepth:
+                img = frame.reformat(format="rgb48le").to_ndarray()
+            else:
+                img = frame.to_ndarray(format="rgb24")
             timestamp_ms = (
                 float(frame.pts) * tb * 1000.0
                 if frame.pts is not None
@@ -662,7 +696,14 @@ class FfmpegProcessor(VideoProcessor):
                     item = encode_q.get()
                     if item is _DONE or isinstance(item, BaseException):
                         return
-                    out_frame = av.VideoFrame.from_ndarray(item, format="rgb24")
+                    if item.dtype == np.uint16:
+                        out_frame = av.VideoFrame.from_ndarray(
+                            item, format="rgb48le"
+                        )
+                    else:
+                        out_frame = av.VideoFrame.from_ndarray(
+                            item, format="rgb24"
+                        )
                     for pkt in self._output_stream.encode(out_frame):
                         self._output_container.mux(pkt)
             except BaseException as exc:  # noqa: BLE001 - re-raised below
