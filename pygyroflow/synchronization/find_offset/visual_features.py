@@ -296,19 +296,38 @@ def estimate_rolling_shutter(
         candidate = dataclasses.replace(params, frame_readout_time=rs_ms)
         return _total_distance(matched_pairs, candidate, 0.0, w, h)
 
+    # The cost surface carries two zero plateaus: +true and a mirrored
+    # −(true+shift) both fit the pairs to sub-pixel (the row-time profile
+    # just mirrors around the frame centre), and the ``dist as u64``
+    # truncation rounds every sub-pixel distance in those plateaus to zero.
+    # Upstream's scan order (from −max upward, strictly-less comparison)
+    # therefore locks onto the *negative* plateau whenever it is reached
+    # first. Both plateaus stabilize equally well — cost 0 IS a sub-pixel
+    # fit — but the positive one matches the physical readout direction
+    # convention, so equal costs tie-break toward a positive rs.
+    def better(cost: float, rs: float) -> bool:
+        if cost < best_cost:
+            return True
+        if cost == best_cost:
+            if best_rs < 0.0 <= rs:
+                return True
+            if (rs < 0.0) == (best_rs < 0.0) and abs(rs) < abs(best_rs):
+                return True
+        return False
+
     max_rs = 1000.0 / fps if fps > 0 else 33.0
     steps = int(max_rs)
     best_rs = 0.0
     best_cost = float("inf")
     for i in range(-steps, steps):
         cost = distance_at(float(i))
-        if cost < best_cost:
+        if better(cost, float(i)):
             best_cost, best_rs = cost, float(i)
 
     for i in range(200):
         rs = best_rs - 1.0 + i * 0.01
         cost = distance_at(rs)
-        if cost < best_cost:
+        if better(cost, rs):
             best_cost, best_rs = cost, rs
 
     logger.debug("rolling shutter estimate: %.2f ms (cost %.1f)", best_rs, best_cost)
