@@ -28,6 +28,53 @@ from pygyroflow.types.quaternion import Quat64
 RESULTS: list[tuple[str, str, bool, str]] = []  # (section, name, ok, detail)
 
 
+def _adapter_info(ad) -> dict:
+    """Adapter fingerprint across wgpu versions.
+
+    0.32 renamed ``request_adapter_info()`` to the ``.info`` property —
+    the getattr-with-default used to silently return an empty dict, which
+    cascaded into SKIP for both the fingerprint and the perf assertions.
+    Fallback chain: .info → request_adapter_info() → enumerate_adapters.
+    """
+    attempts = []
+    info_attr = getattr(ad, "info", None)
+    if info_attr is not None:
+        attempts.append(lambda: info_attr if isinstance(info_attr, dict) else dict(info_attr))
+    req = getattr(ad, "request_adapter_info", None)
+    if req is not None:
+        attempts.append(lambda: dict(req()))
+    for get in attempts:
+        try:
+            info = get()
+            if info:
+                return info
+        except Exception:
+            continue
+    try:
+        import wgpu
+
+        for a in wgpu.gpu.enumerate_adapters_sync():
+            # enumerate 的适配器对象走同样的属性链；只查第一块
+            #（request_adapter 选中的就是它，同一物理设备）。
+            info_attr = getattr(a, "info", None)
+            if info_attr is not None:
+                info = info_attr if isinstance(info_attr, dict) else dict(info_attr)
+                if info:
+                    return info
+            req = getattr(a, "request_adapter_info", None)
+            if req is not None:
+                try:
+                    info = dict(req())
+                    if info:
+                        return info
+                except Exception:
+                    pass
+            break
+    except Exception:
+        pass
+    return {}
+
+
 def record(section: str, name: str, ok: bool | None, detail: str = "") -> None:
     """ok=False → FAIL，ok=None → SKIP（环境不允许判定，不算失败）。"""
     if ok is None:
@@ -107,13 +154,15 @@ def main() -> int:
     try:
         import wgpu
         ad = wgpu.gpu.request_adapter_sync(power_preference="high-performance")
-        adapter_info = dict(getattr(ad, "request_adapter_info", lambda: {})())
+        if ad is not None:
+            adapter_info = _adapter_info(ad)
     except Exception as exc:
         record("[1]", "适配器请求", False, str(exc))
 
     blob = " ".join(str(v) for v in adapter_info.values()).lower()
+    adapter_type = str(adapter_info.get("adapter_type", "")).lower()
     software_markers = ("llvmpipe", "lavapipe", "swiftshader", "software")
-    is_software = any(m in blob for m in software_markers)
+    is_software = any(m in blob for m in software_markers) or adapter_type == "cpu"
     if not adapter_info:
         # 本机 lavapipe 就是这种：拿不到指纹 = 无法证明是真硬件
         record("[1]", "适配器信息", None,
