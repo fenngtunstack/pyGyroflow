@@ -141,15 +141,25 @@ class GyroSource:
         self.file_metadata = telemetry
 
         if has_quats:
-            self.quaternions = dict(telemetry.quaternions)
+            # The parser emits MICROSECOND keys (ts_us = q_ts_ms * 1000);
+            # the internal gyro timeline is milliseconds. Convert here —
+            # the duration block below already divides by 1000, and leaving
+            # the keys in µs made every downstream frame index 1000x too
+            # large (IndexError in default_algo once the max-zoom per-frame
+            # limit list became non-empty; negative pre-roll timestamps
+            # passed the `frame < len` guard as negative indices).
+            self.quaternions = {
+                ts / 1000.0: q for ts, q in telemetry.quaternions.items()
+            }
             self.integration_method = 0
 
-            # Recalculate duration from quaternion timestamps
+            # Recalculate duration from quaternion timestamps (keys are
+            # already in ms after the conversion above).
             ts_keys = sorted(self.quaternions.keys())
             if ts_keys:
                 n = len(ts_keys)
-                first_ts = ts_keys[0] / 1000.0  # us -> ms
-                last_ts = ts_keys[-1] / 1000.0
+                first_ts = ts_keys[0]
+                last_ts = ts_keys[-1]
                 imu_duration = (last_ts - first_ts) * ((n + 1) / n)
                 if abs(imu_duration - self.duration_ms) > 0.01:
                     log.warning(
@@ -255,7 +265,11 @@ class GyroSource:
 
         if self.integration_method == 0:
             # Use pre-integrated quaternions from file metadata
-            self.quaternions = dict(self.file_metadata.quaternions)
+            # (µs keys → ms, same as load_from_telemetry).
+            self.quaternions = {
+                ts / 1000.0: q
+                for ts, q in self.file_metadata.quaternions.items()
+            }
 
             # Apply low-pass filter to quaternions if enabled
             if self.imu_transforms.imu_lpf > 0.0 and self.quaternions and self.duration_ms > 0.0:
