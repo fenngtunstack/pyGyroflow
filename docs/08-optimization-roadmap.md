@@ -103,7 +103,7 @@
 > 2026-10-26 状态复核：下列多项在 8-9 月批次已落地但清单未回写，本次逐项对照代码刷新。剩余开放项只有 P4-2 的外部日志格式与 P4-6 的 GUI 收尾。
 
 - **P4-1 镜头库数据** [x]（2026-08-15 完成）: 官方 `profiles.cbor.gz`（9811 档案）入包 `pygyroflow/resources/camera_presets/`，database.py 加包内候选路径（加载 12409 含展开）；GoPro MINF 机型提取 + `_try_auto_load_lens_profile`（品牌守卫 + 宽高比优先）实测自动命中 HERO12 4k 8:7 Wide（帧级 1.11×→1.22×）；DJI 内嵌档案优先不受影响。
-- **P4-2 telemetry 格式扩展** [部分]: 嵌入式 GoPro GPMF / DJI protobuf / **Sony RTMD / Insta360** 检测与解析已落地（parser.py 分派链 + D-01 的 Sony `0x8005` 焦距链）；**外部日志入口已有 GCSV**（`gcsv.py`）与 gyroflow_proto。仍缺：Betaflight CSV / Runcam 等外部格式——每个都需要真实素材做交叉验证，无素材不立项。
+- **P4-2 telemetry 格式扩展** [部分]: 嵌入式 GoPro GPMF / DJI protobuf / **Sony RTMD / Insta360** 检测与解析已落地（parser.py 分派链 + D-01 的 Sony `0x8005` 焦距链）；**外部日志入口已有 GCSV**（`gcsv.py`）与 gyroflow_proto。**新世代 DJI 覆盖已核实（2026-10-27，真机素材 + 上游情报）**：Osmo Nano（2026-05 机）解析与官方 .gyroflow 逐样本一致（25185）；parser 已处理 `DeviceMultiAttitude` 信封（parser.py:1399-1409，Osmo 360 的 `dvtm_oq101` 同构——current/prev/next 内层仍是已支持的 DeviceAttitude，schema 经 PR55 patch 核对）。Action 6（`dvtm_ac206`）：上游 telemetry-parser 也只有元数据级（issue #58 查明），IMU 解析全生态共同缺口。仍缺：Action 5/6、Pocket 3 相机直出原片做实际回归（社区无公开直链；GitHub issue 附件为截图；需用户提供或联系 telemetry-parser 维护者）；Betaflight CSV / Runcam 外部格式同素材阻塞。
 - **P4-3 keyframes 接入渲染** [x]（2026-08-15 批次③）: video_rotation/fov_scale/zoom center/feather/lens_correction 等逐帧查询接入 frame_transform（含 keyframes 管线接线修复与 2 个动画回归测试）。
 - **P4-4 horizon gravity 数据流** [x]（复核确认，2026-10-26）: manager 读 `use_gravity_vectors` → gyro_source 属性 + 校验和字段 → horizon lock 调用点 `lock.lock(grav=grav, use_grav=use_grav)`（manager.py:1176），horizon.py 重力向量插值分支可达。原清单说的"分支不可达"已过时。
 - **P4-5 smoothing 缺 forward.rs** [x]（不适用，2026-08-15 复核）: 上游 v1.6.3 无 forward 算法，五种为 default/plain/fixed/none + horizon，全部已移植。
