@@ -87,6 +87,58 @@ _PIX_FMT_MAP_10: dict[str, str] = {
     "prores_ks": "yuv422p10le",
 }
 
+# Chroma subsample factors (sx, sy) for the planar 10-bit outputs — the
+# 10-bit encode path builds frames plane-by-plane (see
+# _rgb16_to_yuv_planes) and needs the chroma geometry per format.
+_YUV10_SUBSAMPLE: dict[str, tuple[int, int]] = {
+    "yuv420p10le": (2, 2),
+    "yuv422p10le": (2, 1),
+    "yuv444p10le": (1, 1),
+}
+
+
+def _rgb16_to_yuv_planes(img: np.ndarray, pix_fmt: str) -> av.VideoFrame:
+    """Stabilized uint16 RGB → a planar 10-bit VideoFrame.
+
+    Measured on this ffmpeg build (libswscale 9.1.100), the implicit
+    rgb48le → yuv420p10le conversion collapses 58 luma levels to 9 — the
+    depth the whole 10-bit chain preserves would be lost in the last step.
+    So the 10-bit path converts via the ported pixel_formats Rec709 matrix
+    (limited range) and writes the planes directly, bypassing swscale.
+    """
+    import av
+
+    h, w = img.shape[:2]
+    if h % 2 or w % 2:
+        img = img[: h - h % 2, : w - w % 2]
+        h, w = img.shape[:2]
+
+    from pygyroflow.stabilization.pixel_formats import rgb_to_yuv
+
+    v = img.astype(np.float64) / 65535.0
+    alpha = np.ones((h, w, 1))
+    yuv = rgb_to_yuv(np.concatenate([v, alpha], axis=2), True)
+    # 10-bit MPEG limited range: Y 64..940, UV 64..960.
+    y = np.rint(yuv[..., 0] * 876.0 + 64.0).clip(0, 1023).astype(np.uint16)
+    u = np.rint(yuv[..., 1] * 896.0 + 64.0).clip(0, 1023).astype(np.uint16)
+    v_plane = np.rint(yuv[..., 2] * 896.0 + 64.0).clip(0, 1023).astype(np.uint16)
+
+    sx, sy = _YUV10_SUBSAMPLE.get(pix_fmt, (2, 2))
+    ch = h // sy
+    cw = w // sx
+    if sx > 1 or sy > 1:
+        # 2x2 (or 2x1) box average via reshape-mean — even dims guaranteed.
+        u = u[: sy * ch, : sx * cw].reshape(ch, sy, cw, sx).mean(axis=(1, 3))
+        v_plane = v_plane[: sy * ch, : sx * cw].reshape(ch, sy, cw, sx).mean(axis=(1, 3))
+    u = u.astype(np.uint16)
+    v_plane = v_plane.astype(np.uint16)
+
+    out = av.VideoFrame(w, h, pix_fmt)
+    out.planes[0].update(np.ascontiguousarray(y).tobytes())
+    out.planes[1].update(np.ascontiguousarray(u).tobytes())
+    out.planes[2].update(np.ascontiguousarray(v_plane).tobytes())
+    return out
+
 # ProRes needs an explicit profile: prores_ks defaults to "proxy" (0), which
 # is a quarter-resolution mezzanine — the wrong thing to hand someone who
 # asked for ProRes output.  3 = HQ.
@@ -697,9 +749,17 @@ class FfmpegProcessor(VideoProcessor):
                     if item is _DONE or isinstance(item, BaseException):
                         return
                     if item.dtype == np.uint16:
-                        out_frame = av.VideoFrame.from_ndarray(
-                            item, format="rgb48le"
-                        )
+                        out_pix = self._output_stream.pix_fmt
+                        if out_pix in _YUV10_SUBSAMPLE:
+                            # 10-bit planar output: convert via the ported
+                            # Rec709 matrix and write planes directly — the
+                            # implicit rgb48le reformat loses most of the
+                            # depth this chain just preserved.
+                            out_frame = _rgb16_to_yuv_planes(item, out_pix)
+                        else:
+                            out_frame = av.VideoFrame.from_ndarray(
+                                item, format="rgb48le"
+                            )
                     else:
                         out_frame = av.VideoFrame.from_ndarray(
                             item, format="rgb24"
@@ -747,8 +807,14 @@ class FfmpegProcessor(VideoProcessor):
                     skipped += 1
                     continue
                 processed = callback(img, timestamp_ms, input_index)
-                # Ensure uint8 for encoding.
-                if processed.dtype != np.uint8:
+                # Cast for encoding. uint16 stays uint16 — the 10-bit chain
+                # (C-02) delivers uint16 frames and the encode loop picks
+                # the frame format from the array dtype; forcing uint8 here
+                # quantized every >8-bit render to flat white (clip to 255
+                # → 255<<8 on readback). Float frames keep their historical
+                # uint8 landing (EXR sequence output quantized the same way
+                # before 10-bit support existed).
+                if processed.dtype != np.uint8 and processed.dtype != np.uint16:
                     processed = np.clip(processed, 0, 255).astype(np.uint8)
                 # A duplicate is the same array written again, which is what
                 # upstream's repeat_times does — the encoder reads it once per

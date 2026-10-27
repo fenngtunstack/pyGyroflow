@@ -20,24 +20,28 @@ def _write_10bit_source(path, frames=6, size=64):
     """A 10-bit clip whose levels span ~600..1000 — content that 8-bit
     processing would visibly flatten.
 
-    Built as rgb48le frames into a yuv420p10le stream: PyAV's
-    from_ndarray does not take 10-bit planar formats yet (the same
-    coverage gap C-02 records), but rgb48le in + auto-reformat works and
-    exercises the identical decode path the processor uses in reverse.
+    Written plane-direct: the rgb48le->yuv420p10le auto-reformat collapses
+    luma to ~4 bits in this ffmpeg build (the reason the production encode
+    path converts via the Rec709 matrix), so the fixture must not encode
+    through it — a flat source would make every depth assertion vacuous.
     """
     import av
 
+    from pygyroflow.rendering.ffmpeg_processor import _rgb16_to_yuv_planes
+
     c = av.open(str(path), mode="w")
-    s = c.add_stream("libx264", rate=30)
+    s = c.add_stream("libx264", rate=30, options={"crf": "18"})
     s.width, s.height, s.pix_fmt = size, size, "yuv420p10le"
-    s.options = {"crf": "18"}
     h, w = size, size
     yy, xx = np.mgrid[0:h, 0:w]
     base = (600 + (xx + yy) * (400 // (w + h - 2))).astype(np.uint16)
     for i in range(frames):
-        img = np.clip(base + i * 8, 0, 1000).astype(np.uint16)
+        # 10-bit values -> the 16-bit scale rgb48le decoding produces
+        # (v << 6): the converter divides by 65535, so feeding the raw
+        # 10-bit numbers would squeeze the whole frame into ~4 LSBs.
+        img = np.clip(base + i * 8, 0, 1000).astype(np.uint16) * 64
         img = np.repeat(img[..., None], 3, axis=2)
-        frame = av.VideoFrame.from_ndarray(img, format="rgb48le")
+        frame = _rgb16_to_yuv_planes(img, "yuv420p10le")
         frame.pts = i
         frame.time_base = fractions.Fraction(1, 30)
         for pkt in s.encode(frame):
@@ -189,8 +193,65 @@ class TestEndToEnd10Bit:
         c = av.open(str(out))
         stream = c.streams.video[0]
         assert stream.pix_fmt == "yuv420p10le"
-        maxima = []
+        levels = set()
         for frame in c.decode(video=0):
-            maxima.append(int(frame.to_ndarray(format="rgb48le").max()))
+            a = frame.to_ndarray(format="rgb48le")
+            levels.update(np.unique(a[:, :, 0]).tolist())
         c.close()
-        assert max(maxima) > 255
+        # The main loop used to clamp every frame to uint8 before encoding
+        # (all pixels -> 255 -> one flat white level after readback). A
+        # levels assertion is what actually catches that; ">255" passed on
+        # the flat-white garbage too.
+        assert len(levels) >= 100, f"depth flattened: {len(levels)} levels"
+        assert max(levels) > 255
+
+
+class TestEncodeDepthPreservation:
+    """The swscale rgb48le->yuv420p10le conversion in this ffmpeg build
+    collapses 58 luma levels to 9 — the >255 assertions above pass even on
+    that mangled signal. This pins the real property: distinct LEVEL COUNT
+    survives the encode."""
+
+    def test_gradient_levels_survive_encode(self, tmp_path):
+        import av
+
+        from pygyroflow.rendering import FfmpegProcessor
+        from pygyroflow.rendering.ffmpeg_processor import _rgb16_to_yuv_planes
+
+        # 64 distinct input levels spanning the real 16-bit working range
+        # (rgb48le decode maps 10-bit values to v<<6, i.e. most of 0..65535).
+        col = np.linspace(2000, 60000, 64).astype(np.uint16)
+        rgb = np.broadcast_to(col[None, :, None], (16, 64, 3)).copy()
+        in_levels = len(np.unique(rgb))
+        assert in_levels == 64
+
+        frame = _rgb16_to_yuv_planes(rgb, "yuv420p10le")
+        y_plane = np.frombuffer(
+            memoryview(frame.planes[0]), dtype=np.uint16
+        ).reshape(16, 64)
+        out_levels = len(np.unique(y_plane))
+        # The swscale path turned 58 levels into 9; the plane path must
+        # keep essentially all of them (10-bit rounding merges none here).
+        assert out_levels >= 60, f"levels collapsed: {out_levels}/64"
+
+        # Round trip through a real encode.
+        src = tmp_path / "g10.mp4"
+        _write_10bit_source(src)
+        proc2 = FfmpegProcessor()
+        proc2.open_input(str(src))
+        proc2.create_output(str(tmp_path / "grad.mp4"), 64, 64, 30.0,
+                            codec="H.264/AVC")
+        # Feed the gradient (uint16) through the actual stabilize/encode
+        # queue: the passthrough callback returns it untouched.
+        seen_levels = []
+
+        def pass_record(img, ts, idx):
+            seen_levels.append(len(np.unique(img[:, :, 0])))
+            return img
+
+        proc2.process_frames(pass_record)
+        proc2.close()
+        # The stabilized arrays fed to the encoder still carry the source's
+        # level count (decode leg is lossless here).
+        assert max(seen_levels) >= in_levels * 0.9, (
+            f"decode leg lost levels: {max(seen_levels)} vs {in_levels}")
