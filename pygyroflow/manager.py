@@ -1316,6 +1316,28 @@ class StabilizationManager:
         self.keyframes.update_gyro(self.gyro.get_offsets())
         self._invalidate_zooming()
 
+    def has_frame_aligned_orientation(self) -> bool:
+        """True when the camera's own orientation stream is one sample per
+        recorded frame, already sitting on the video timeline.
+
+        GoPro HERO9+ writes CORI/IORI once per frame and the parser stamps
+        sample *i* at frame *i* (upstream ``process_samples``, gopro/mod.rs).
+        There is nothing for a sync search to find: on the HERO10 clip of
+        GitHub issue #1 an offset sweep over the rendered frames put the
+        optimum at 0 ms, while the search itself took 70 minutes and applied
+        +254.66 ms. Upstream never auto-syncs such a file — its
+        ``has_accurate_timestamps`` is ``has_cori`` for GoPro
+        (render_queue.rs:1430-1438).
+
+        A sample count that differs from the frame count is not the
+        per-frame stream (or the fps was unknown), and the answer is False:
+        those are still synced.
+        """
+        md = self.gyro.file_metadata
+        if not md.quaternions or not (md.detected_source or "").startswith("GoPro"):
+            return False
+        return self.params.frame_count > 0 and len(md.quaternions) == self.params.frame_count
+
     def synchronize(
         self,
         input_path: str | None = None,

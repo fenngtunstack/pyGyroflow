@@ -22,6 +22,7 @@ Options:
                         2 = + redistort; EXR next to the video)
     --stdout-progress   Log one JSON progress line per second on stdout
     --smoothness  Smoothness factor 0-1 (default: 0.5)
+    --max-zoom    Zoom limit in percent, or "off" for none (default: 130)
     --gpu         Enable GPU acceleration (experimental)
 """
 
@@ -30,6 +31,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import sys
 import time
@@ -111,6 +113,51 @@ def merge_json(target, extra):
             merge_json(target[key], value)
         else:
             target[key] = value
+
+
+def autosync_decision(flag: bool | None, frame_aligned: bool) -> str:
+    """What to do about auto-sync: ``"run"``, ``"skip"`` or
+    ``"skip-frame-aligned"``.
+
+    ``--autosync`` is tri-state. An explicit flag wins either way. Left
+    unset, the search runs unless the camera's orientation stream is one
+    sample per recorded frame (see
+    :meth:`StabilizationManager.has_frame_aligned_orientation
+    <pygyroflow.manager.StabilizationManager.has_frame_aligned_orientation>`):
+    that stream is already on the video timeline, and on the HERO10 clip of
+    issue #1 the search took 70 minutes to apply +254.66 ms where 0 was
+    right.
+    """
+    if flag is not None:
+        return "run" if flag else "skip"
+    return "skip-frame-aligned" if frame_aligned else "run"
+
+
+def parse_max_zoom(text: str) -> float:
+    """``--max-zoom``: a zoom limit in percent, or ``off`` (→ ``0.0``).
+
+    Upstream's "Zoom limit" (Stabilization.qml) runs 110-300% and treats
+    anything up to 50 as "no limit"; the manager works the same way
+    (:meth:`StabilizationManager._apply_max_zoom_limit
+    <pygyroflow.manager.StabilizationManager._apply_max_zoom_limit>`), so
+    ``off`` parses to ``0.0`` and the caller stores ``None``. A percent
+    that small is far more likely a typo (``13`` for ``130``) than a
+    request, so it is an error rather than a silent off.
+    """
+    if text.strip().lower() in ("off", "none", "0"):
+        return 0.0
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"expected a zoom limit in percent or 'off', got {text!r}"
+        ) from None
+    if not math.isfinite(value) or value <= 50.0:
+        raise argparse.ArgumentTypeError(
+            f"{text!r} is not a zoom limit: use a percent above 50 "
+            f"(110-300 is the usual range) or 'off'"
+        )
+    return value
 
 
 def project_output_path(rendered_path, suffix=DEFAULT_SUFFIX):
@@ -289,6 +336,18 @@ def build_parser() -> "argparse.ArgumentParser":
         help="Smoothness factor 0-1 (default: 0.5)",
     )
     parser.add_argument(
+        "--max-zoom",
+        type=parse_max_zoom,
+        metavar="PERCENT|off",
+        default=None,
+        help="Zoom limit for adaptive zoom, in percent (default 130, which is "
+             "upstream's; 110-300 is the usual range). Where stabilizing a "
+             "frame would need a larger crop, the smoothing is relaxed to "
+             "stay within it: less crop, more of the shake kept. 'off' removes "
+             "the limit: full smoothing, as much crop as it takes, and no "
+             "relaxation passes. Unset keeps what a project or preset says",
+    )
+    parser.add_argument(
         "--gpu",
         action="store_true",
         help="Enable GPU acceleration (verified on hw: ~2.4x faster end-to-end)",
@@ -301,10 +360,13 @@ def build_parser() -> "argparse.ArgumentParser":
     parser.add_argument(
         "--autosync",
         action=BooleanOptionalAction,
-        default=True,
-        help="Auto-sync gyro to video via optical flow before stabilizing "
-             "(default: on; guards reject low-confidence results and fall "
-             "back to zero offset. Use --no-autosync to skip)",
+        default=None,
+        help="Auto-sync gyro to video via optical flow before stabilizing. "
+             "Default: only where the timeline needs it — a camera that "
+             "wrote its orientation once per recorded frame (GoPro HERO9+ "
+             "CORI) is frame-aligned by construction and is skipped. "
+             "--autosync forces the search (guards reject low-confidence "
+             "results and leave the offset at zero); --no-autosync skips it",
     )
     parser.add_argument(
         "--horizon-lock",
@@ -526,6 +588,15 @@ def main(argv=None) -> None:
                     mgr.gyro.set_use_gravity_vectors(True)
                 log.info("Horizon lock: %.0f%%", min(100.0, args.horizon_lock))
 
+            # Zoom limit (upstream's "Zoom limit"). Like --smoothness just
+            # above, an explicit flag wins over a project or a preset.
+            if args.max_zoom is not None:
+                mgr.set_max_zoom(args.max_zoom or None)  # 0.0 is how `off` parses
+                log.info(
+                    "Zoom limit: %s",
+                    f"{args.max_zoom:g}%" if args.max_zoom else "off",
+                )
+
             # Sync parameters, in increasing order of precedence: the lens
             # profile's own sync_settings, then a preset's synchronization
             # section (which apply_preset merged into that same dict), then
@@ -543,7 +614,18 @@ def main(argv=None) -> None:
                         log.info("Sync %s from %s: %s", key, name, source[key])
 
             # Auto-sync gyro timeline to video (optical flow based)
-            if args.autosync:
+            autosync = autosync_decision(
+                args.autosync, mgr.has_frame_aligned_orientation()
+            )
+            if autosync == "skip-frame-aligned":
+                log.info(
+                    "Auto-sync skipped: the camera wrote its orientation once "
+                    "per recorded frame (%d samples for %d frames), so it is "
+                    "already on the video timeline. Use --autosync to force "
+                    "the search.",
+                    len(mgr.gyro.file_metadata.quaternions), info["frame_count"],
+                )
+            elif autosync == "run":
                 try:
                     offset = mgr.synchronize(**sync_kwargs)
                 except Exception as exc:

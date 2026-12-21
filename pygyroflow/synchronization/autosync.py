@@ -216,6 +216,32 @@ class AutosyncProcess:
             ),
         )
 
+        # The RS search's edge rule, applied to the last resort as well: a
+        # peak at the rim of the window is the boundary, not a match. On the
+        # HERO10 clip of issue #1 this fallback, fed a handful of visual
+        # rotations, returned +254.66 ms out of a ±250 ms window — and the
+        # offset went on to a stream that needed none.
+        if offset is not None and not np.isfinite(offset):
+            logger.warning(
+                "Cross-correlation offset is not finite (%r); rejecting", offset
+            )
+            offset = None
+        elif offset is not None:
+            # Method 2 searches around the initial guess; the 0/1 fallback
+            # takes no initial offset and searches around zero. No special
+            # case for an empty window: nothing was searched, so nothing is
+            # a match — which is what the inequality says on its own.
+            centre = initial_offset_ms if self._offset_method == 2 else 0.0
+            if abs(offset - centre) >= search_range_ms / 2.0 * 0.9:
+                logger.warning(
+                    "Cross-correlation offset %.2f ms is outside 90%% of the "
+                    "search radius (%.2f ms from %s); the rim of the window "
+                    "is not a match, rejecting",
+                    offset, abs(offset - centre),
+                    "the initial guess" if self._offset_method == 2 else "zero",
+                )
+                offset = None
+
         if progress_callback:
             progress_callback(1.0)
 
