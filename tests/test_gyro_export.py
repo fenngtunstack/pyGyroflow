@@ -90,6 +90,20 @@ class TestExportGyroCsvFull:
         assert rows[0][-1] == "fov_scale"
         assert float(rows[1][-1]) == pytest.approx(1.25)
 
+    def test_preroll_sample_takes_frame_zero_fov(self, tmp_path):
+        """A sample from before the first frame belongs to frame 0. A bare
+        negative index reads from the end of the list instead — here the
+        last frame's 0.123."""
+        identity = Quat64.identity()
+        # 30 fps: one frame of preroll, then 0.3, 1.3 and 2.3 frames in.
+        quats = {ts: identity for ts in (-33_334, 10_000, 43_333, 76_667)}
+        out = tmp_path / "gyro.csv"
+        export_gyro_csv_full(
+            quats, quats, str(out), fovs=[0.9, 0.8, 0.7, 0.123], fps=30.0
+        )
+        got = [float(row[-1]) for row in _read_rows(str(out))[1:]]
+        assert got == pytest.approx([0.9, 0.9, 0.8, 0.7])
+
 
 class TestSimpleExports:
     def test_csv_round_trip(self, tmp_path):

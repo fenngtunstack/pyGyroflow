@@ -121,6 +121,10 @@ def export_gyro_csv_full(
 
             if fovs is not None and fps > 0:
                 frame = int(ts_ms * fps / 1000.0)
+                # A preroll sample (from before the first frame) belongs to
+                # frame 0, as in upstream's export. A bare negative index
+                # reads from the end of the list instead.
+                frame = max(0, frame)
                 fov_val = fovs[frame] if frame < len(fovs) else 1.0
                 row.append(f"{fov_val:.6f}")
 

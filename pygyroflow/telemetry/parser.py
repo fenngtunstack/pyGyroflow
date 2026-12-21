@@ -664,8 +664,18 @@ def _parse_gopro(data: bytes, fps: float, video_size: tuple[int, int] = (0, 0)) 
     (ImageOrientation) quaternion streams take priority: they are combined
     (CORI * IORI) into FileMetadata.quaternions exactly like upstream
     telemetry-parser's process_samples(), with frame-aligned timestamps
-    from the video fps. Upstream Gyroflow stabilizes from these directly
-    (integration_method = 0), bypassing raw-IMU integration entirely.
+    from the video fps.
+
+    This port stabilizes from them directly (integration_method = 0,
+    bypassing raw-IMU integration). Upstream Gyroflow does not: for a GoPro
+    file its ``GyroSource::integrate`` runs them through
+    ``QuaternionConverter::convert`` — re-anchored to the raw-IMU
+    integration, following it with a slow correction — unless gravity
+    vectors are in use. The converter is ported
+    (``imu_integration/converter.py``) but deliberately not wired in: on
+    the HERO10 clip of GitHub issue #1 its output tracks the raw gyro
+    slightly less closely than CORI*IORI itself (correlation 0.983 against
+    0.999), the gap being that low-frequency correction.
 
     Axis orientation follows upstream telemetry-parser: derived from
     ORIN+ORIO -> MTRX -> IMUO when the tags exist, with model-specific

@@ -728,8 +728,12 @@ class FfmpegProcessor(VideoProcessor):
         # A frame-count estimate for progress reporting: the decoder's
         # duration at the container fps. VFR clips and trim ranges make the
         # true count unknowable up front; the callback clamps to 1.0.
-        duration_s = float(in_info.get("duration") or 0.0)
-        estimated_total = int(duration_s * fallback_fps) if duration_s else 0
+        # ``info["duration"]`` is in milliseconds (see open_input); taken
+        # for seconds it made the estimate 1000x too large, so the fraction
+        # never passed 0.1% — here, in --stdout-progress, and in the render
+        # queue's progress, which passes it through unchanged.
+        duration_ms = float(in_info.get("duration") or 0.0)
+        estimated_total = int(duration_ms / 1000.0 * fallback_fps) if duration_ms else 0
 
         # Three-stage pipeline: decode thread -> stabilize (this thread) ->
         # encode thread. Both C stages release the GIL (PyAV / numpy /
