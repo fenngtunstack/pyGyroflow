@@ -164,6 +164,7 @@ python -m pygyroflow ..\GX010045.MP4 -o out.mp4 --smoothness 0.5   # 真实视�
 | 2026-10-27 | **大疆素材格式回归：解析器全对，渲染链一个真 bug** | 素材就在盘上：Avata 4k60（2.4GB/8619 帧）与 Osmo Nano（官方 .gyroflow 工程含 25185 样本真值）。解析器双双精确命中：FC8183 检出/287447 四元数/9.72ms；**Osmo Nano 25185 样本 = 官方工程精确一致**、9.11ms。渲染链暴露真 bug：`load_from_telemetry` 摄取四元数时只把键当 µs 重算 duration（/1000），**从不转换键本身**——内部时间线是 ms，平滑帧索引巨大 1000 倍；此前 fov_limit 列表恒空使守卫 `frame < len(0)` 恒 False 而无害，D-05 反馈回路让列表非空后即炸 IndexError。连带：duration 块二次除 1000（修复后 25.1ms）。修复两处摄取点 µs→ms + duration 块去二次转换，Avata/Osmo Nano 渲染 753/753 帧全通。与官方稳定化输出对照：默认设置 mean 44px、工程参数 116px（1080p）——设置差范畴，与 09-15 记录一致 |
 | 2026-10-27 | **BT.2020 色彩矩阵 + 标签透传** | rgb_to_yuv 加 matrix 参数（ITU-R 系数），编码矩阵按源标签选，输出 VUI 回写 primaries/trc/matrix（UNSPECIFIED 不造数）。真机 CLI 实跑 BT.2020/PQ 标签全链路保留。8 项测试 |
 | 2026-10-27 | **黑盒测试套件固化（tests/test_blackbox_cli.py，10 项）** | 真素材实跑抓出的四类问题固化为 CLI 子进程级断言：µs 键崩溃（u16 渲染帧数+层级哨兵）、uint8 钳位+swscale 塌缩（同条 100 层级断言）、BT.2020 标签丢失（CLI 出文件后读 VUI）、坏输入退出码（不存在/损坏文件必须非零退出且无输出文件）。另含 CRF 单调性、ProRes pix_fmt、工程导出/加载、STMap 导出、autosync 不崩不挂。教训：dtype/>255/内部 API 状态在乱码信号上也过得去，只有「CLI 进、文件出、文件属性」层次才接得住 |
+| 2026-12-19 | **GitHub issue #1（GoPro HERO10 无防抖）：订正 10-27 的 µs→ms，四元数时间线回归 µs（`fa9e208`、`4c6c7ba`）** | 10-27 条目"内部时间线是 ms"是错的：积分器、`get_quat_at_timestamp`、frame_transform 批量查表、工程文件、上游 `TimeQuat` 全按 µs，唯一按 ms 写的是平滑器的帧索引。键改成 ms 后，HERO10 上 23 ms 之后的查表全钳到片尾（整段同一个姿态，与真值差 18°~88°）；Osmo Nano（10-27 的验收素材）最差 176°、逐帧 FOV 恒 0.985——那条"mean 44px 属设置差"就是这个 bug。IndexError 的真根因是帧索引少一个 /1000（µs 键下索引是帧号的 1000 倍，正时间戳一律越过表尾、预卷负时间戳越界），抽成 `sample_frame_index` 按上游语义修。连带：max zoom 反馈回路第一次真正生效（加了 `--max-zoom PERCENT|off` 开关，`off` 即从前的实际行为）；CLI 默认 autosync 在 HERO10 上跑 69.7 分钟后采纳了回退互相关的 +254.66 ms（偏移扫描证明最优是 0）——`--autosync` 改三态，逐帧姿态流默认跳过，回退结果落在窗口边缘即拒绝。测试 +71，详见文末 12-19 节 |
 | 2026-10-26 | **C-09 余项 + C-16/C-17 闭环、D-16/D-24/D-29 复核** | C-09：timecode 流级回退 + keep_awake 三平台防休眠（best-effort no-op 降级），%Nd 清理终判为上游不存在；C-16：get_name/safe_filename/get_json/save_to_file（格式串测试钉住）；C-17：swapped-aspect 搜索档 + set_profile_ratings（缺失条目清空=上游无条件 get 语义）+ _insert 去重复核已有。复核改判：D-16 adjust_lens_profile 已实现（rescale_coeffs 上游死代码）、D-29 from_index 已实现。测试 +15 |
 | 2026-10-26 | **P4 区复核 + P4-6 收尾、C-12 队列五件套** | P4 逐项对照代码刷新：P4-3/4/7/8 实际已落地（台账过时），余 P4-2 外部日志（素材阻塞）；P4-6 补齐 Max zoom 接线 + 播放循环（QTimer 步进复用 seek 路径），offscreen GUI 测试 7 项。C-12 队列：并行/暂停取消/持久化/when_done/真实稳定 job 五件套 + 9 项测试；CLI `-j/-d/--watch` 到队列的路由是余下接缝（内联渲染体提取重构单独一轮） |
 | 2026-10-26 | **P2-8 高收益档落地：u32 打包上传** | u8 帧 4 通道打包 u32 字（灰度 4 像素/字 + 行补齐），shader read_input_at 加 packed 变体（INPUT_SCALAR 占位符 + 条件块，输出保持 planar f32），上传流量 3× 削减（RGB 12→4 B/px），1080² 帧 101.1→77.9 ms（-23%，lavapipe）。packed vs f32-upload 输出 array_equal 钉住（unpack 是精确整数值，两条路径解码严格相同）；灰度恒等映射 array_equal == 原帧。三个坑：占位符替换顺序（INPUT_SCALAR 含 SCALAR 子串）、kp.stride 补丁序列化后恢复 + upload 用已序列化 bytes（否则恢复后的 stride 传上 GPU）、块剥离要剥"不用的那个"（第一次写反，identity 测试 diff 255 当场抓住）。u16/f32 输入仍走 f32 上传（u16 打包 2× 收益留作后续） | |
@@ -498,6 +499,45 @@ python -m pygyroflow ..\GX010045.MP4 -o out.mp4 --smoothness 0.5   # 真实视�
 - 2026-08-16 的"RS 分带负结果"与 P2-9 的分带并行当时判断"不是一回事"——判断本身没错（一个死于逐调用开销，一个死于带宽），但两条负结果同向：CPU map 链上调度类的优化都死了，活着的是字节搬运的削减。
 
 **后续顺序**：P2-6（f32 链，✓）→ P2-10（编码器旋钮，✓）→ P2-8 低风险档（✓）→ P2-9（✗ 负结果已回退）→ P2-7（内存复用，余下唯一大项，且因带宽束缚其地位上升——省临时量同时省时间与峰值内存）。C-02 的 10-bit 折叠不在 P2 排期里，归 09 台账的位深管线项。
+
+## 2026-12-19 GitHub issue #1（GoPro HERO10 无防抖）：四元数时间线回归订正
+
+issue 是 7 月提的。给 reporter 的回复稿说三处异常"当前代码都已处理"，照着逐条核实：前两条属实，第三条在 HEAD 上不成立，状态比 issue 当时还糟。
+
+这里的 HEAD 指本地 main（`e1a80b7`）。它领先的 7 个提交当时一个都没推送，`fce3633` 只存在于本地，GitHub 上的 main 停在 `c6b5969`。但 origin/main 上 reporter 那条命令同样不能用：autosync 对所有文件无条件执行，而 synchronization、manager、CLI 三处与本地逐字节相同——12-19 强制 autosync 那次的实测（69.7 分钟、采纳 +254.66 ms）就是 origin/main 的表现。时间线修复拦下的是另一次事故：本地 main 一推送，所有自带姿态数据的相机就都坏了。
+
+**复现**。素材一直在盘上：`testvideos/extra-07-GoPro-Hero-10.MP4`（Gyroflow 公开测试片，1080p59.94、1384 帧、23.09 s），`verify_multiplatform.py` 的清单里就有。HEAD 上加载一切正常——1384 个 CORI\*IORI、镜头精确命中 `gopro-hero10black-wide-1920x1080@59940-no-eis`、RS 13.31 ms——但 `org_quat_at_timestamp` 从 23 ms 起对任何时刻都返回片尾那一个姿态，与解析器自己的流差 9°~88°。本地 main 上测试全绿（1707 passed）的同时，所有自带预积分四元数的相机都没有防抖：测试要么直接往 `gyro.quaternions` 里塞 µs 键，要么走原始 IMU 积分，没有一条经过 `load_from_telemetry` 再查表。
+
+**根因**。`fce3633`（10-27）把 `load_from_telemetry` / `integrate` 里的键从 µs 改成了 ms。全工程只有一处按 ms 写——平滑器里把样本映射到视频帧的索引；其余全按 µs：6 个积分器、`get_quat_at_timestamp`、frame_transform 的批量查表、工程文件读写、上游的 `TimeQuat`。mypy 从那天起就报 `source.py` 的 4 条 float 键错误（`TimeQuat` 的键是 int），只是基线没有门禁。
+
+那个提交要修的 IndexError 另有根因：`round(ts / 1000 * fps)` 作用在 µs 键上是帧号的 1000 倍——正时间戳一律越过表尾（max zoom 的逐帧限幅只碰得到 t=0 那一个样本），预卷的负时间戳直接越界。换成 ms 键只是让这个表达式碰巧算对，代价是查表全废；而且它连 IndexError 都没修掉（预卷 + 短限幅表在 HEAD 上照样炸）。
+
+**修复**。两处摄取点恢复 `dict(...)` 原样，duration 块恢复 /1000；帧索引抽成 `smoothing/base.py::sample_frame_index`，照上游 `frame_at_timestamp(..) as usize`：除够两个 1000，半帧按 Rust 远离零（Python 的 `round` 是银行家舍入，25 fps + 200 Hz 的样本恰好落在半帧上，负半帧同理），预卷样本的负帧号不进表。最后这条我第一版写错了——写成"`as usize` 饱和到 0，预卷用第 0 帧的限幅"，还配了测试把它钉住；独立审查把上游语义编译成 Rust 对照才纠正过来：`frame_at_timestamp` 返回 `i32`，**整数**的 `as usize` 是回绕不是饱和（浮点转换才饱和），负帧号回绕成 `usize::MAX` 后 `Vec::get` 落空，所以上游对预卷样本既不给逐帧限幅也不给逐帧视场角。顺手删掉 `telemetry/__init__.py` 里"先试 native bridge"的过时 docstring。（`fa9e208`）
+
+**修复后才暴露的两件事**：
+
+- max zoom 反馈回路第一次真正起作用：HERO10 上 1384 帧里 645 帧做了平滑放宽，最大裁切压到 127%。之前的输出等于没有这个功能，而它是上游算法（lib.rs 的阈值 0.95/0.9/0.85/0.8 逐项一致）。
+  做成了 CLI 开关 `--max-zoom PERCENT|off`：不填就是上游默认的 130%，`off` 就是从前的实际行为（此前只能写进 preset 的 JSON，没人猜得到）。HERO10 实测：默认最大裁切 127%、645 帧放宽、Computing 175 s；`off` 148%、0 帧放宽、45 s（少跑 3 遍变焦迭代）；7–11 s 剧烈段的滚转抖动 0.038/0.137/0.242 → 0.029/0.130/0.219 °/帧²，平移抖动 p99 19.1 → 13.6 px。合成 8° 抖动片上差距更大：平滑轨迹抖动差 6.7×（裁切 130% 对 141%）；限值高于片子本身需要的裁切时，与 `off` 完全等价。
+- CLI 默认 autosync 在这个文件上跑了 **69.7 分钟**。RS 搜索的结果被对照守卫拒绝（守卫本身有问题，见遗留 2；先前我把它读成"精修跑飞"，是错的）；回退的互相关在只有 0~1 个视觉旋转估计的情况下返回窗口边缘的 **+254.66 ms，并被直接采纳**。拿这份成品量，抖动中位数是 0 ms 版本的 2 倍，平移抖动比原片还大。
+
+  所以另做了两处：`--autosync` 改三态——不指定时，相机自带逐帧姿态流（GoPro、样本数＝帧数）默认跳过并打一行日志，`--autosync` 强制搜；互相关兜底补上 RS 路径早有的那条规则，结果落在搜索窗 90% 以外即拒绝。（`4c6c7ba`，`--max-zoom` 开关也在这个提交里。）
+
+**为什么敢跳过同步**。两路独立证据。遥测侧：CORI\*IORI 的角速度与原始陀螺整体相关 0.999，逐 2 s 窗口幅度比都是 1.00，最佳滞后全片只漂 0.33 ms——解析出来的姿态流和原始陀螺互相印证，时间戳模型没有累计漂移。画面侧：固定平滑结果，对同一段剧烈片段（7–11 s）扫 −16.7…+16.7 ms，最优干净地落在 0——半帧误差让 p99 抖动从 6.9 涨到 26–32 px。（两路遥测之间恒差 7.6 ms，约半帧；既然 CORI 的帧序号时间戳与画面对齐，晚的是原始陀螺网格。这也是 autosync 该拿姿态流、而不是拿原始陀螺去对齐的原因——现在的 RS 搜索正是这么做的。）上游也是这么做的：`has_accurate_timestamps` 对 GoPro 就是 `has_cori`，render_queue.rs:1438 不给它做 autosync。
+
+**实测**（HERO10，回复稿里给 reporter 的那条命令，默认 H.265 和 preset）：`Auto-sync skipped: … (1384 samples for 1384 frames)`，4 s 进入计算，计算 4 分 13 秒，渲染 13 分，本机全程 17 分 20 秒（HEAD 的默认命令是 autosync 69.7 分钟 + 计算 + 渲染，共 1 小时 27 分）；`Processed 1384 frames`，输出 HEVC 1384 帧 23.09 s 带音频——issue 里丢的 12 帧尾帧在。全片 roll jerk（med/p90/p99，°/帧²）：输入 0.059/0.198/0.462 → 输出 0.033/0.146/0.350；平移抖动的尾部（p99）反而从 10 px 到 16 px，是 130% 变焦上限下逐帧放宽平滑带来的拐点，不限变焦时是 13.6 px（7–11 s 窗口，默认是 19.1）。渲染保真：输出帧实测的滚转角与平滑轨迹预测值相关 0.994，逐帧抖动中位数 0.029 对预测 0.030——残余抖动就是平滑轨迹自己的，渲染没有另加误差。抖动（roll jerk，7–11 s，med/p90/p99，°/帧²）：输入 0.073/0.192/0.308 → 默认设置 0.035/0.131/0.200；遥测侧三轴角加加速度 0.185/0.387/0.567 → 0.081/0.124/0.181。这段片子的运动 99% 在 4 Hz 以下，角速度中位数 102°/s、p99 344°/s；默认 smoothness 0.5 的速度自适应平滑在这个速度下按公式推算时间常数只剩 0.13 s 左右，剩下的运动是算法设计如此——参数与上游 default_algo.rs 逐项相同，08-15 也验过与 Rust 移植版逐位一致。
+
+DJI Osmo Nano（10-27 的验收素材）同一探针：HEAD 最差 176°、逐帧 FOV 恒 0.985；修复后 0.023°、FOV 0.84–0.99，6 个预卷负时间戳样本不再越界。默认命令全片 753/753 帧带音频；roll jerk（med/p90/p99，°/帧²）输入 0.215/1.120/2.295 → 输出 0.017/0.088/0.173，官方 Gyroflow 成片同口径 0.010/0.046/0.096——正常云台素材上是实打实的稳定（约 13×），离官方差约 2×，同步偏移走的兜底 1.40 ms 而不是实测最优的 +8 ms 是嫌疑之一。Hero6 原始陀螺积分路径两边逐项一致，没被波及。
+
+**测试**。新增 `tests/test_quaternion_timeline.py`（27 项）、`tests/test_autosync_default.py`（21 项，含 CLI 级接线：默认跳过、`--autosync` 强制、`--no-autosync` 不搜）和 `tests/test_cli_max_zoom.py`（23 项，含从 CLI 存出的工程文件读回生效值：preset、开关、谁覆盖谁）。前者做了三向对照：原始 HEAD 上 23 项失败，只恢复 µs 键时 19 项失败，键和帧索引都修后全过——两个根因各自由一组测试钉住。全量 pytest：1778 passed / 6 skipped（基线 1707 / 6，新增 71，无失败）。
+
+**遗留**（都没动，按影响排序）：
+
+1. `Computing stabilization` 在 HERO10 上 6.6 分钟（4 遍 FOV × 1384 帧 × 70 ms；issue 里 reporter 的机器是 20 s）。逐点旋转查表向量化的原型实测 70→40 ms/帧，只有 1.7×，与标量循环差 9e-13 px——cProfile 把四元数那部分夸大了，大头在 `undistort_points` 的逐点 Python 循环，要动是更大的一轮。
+2. RS autosync 的对照守卫在拿两种量纲比。`sync()` 返回的是 `simple_objective`（逐帧 `Σ log1p` 直接求和），守卫的 `_rs_cost_at` 算的是 pre_sync 式的 `Σ sqrt(sqrt(Σ log1p))`；Hero6 93 帧探针上同一个延迟下两者差 10.8 倍，所以日志里"best 262973 vs neighbour median 16364"的 16 倍不是地形平，是量纲不同——真机素材上 RS 结果一律被拒，实际生效的从来是兜底互相关（Osmo Nano：1.40 ms，而 09-14 记的实测最优是 +8 ms）。修法是让胜出点也走 `_rs_cost_at`，但改之前要拿偏移扫描当真值先验一遍精修本身准不准，这次没动。代价也在这：精修是 400 轮外层 × 每帧一次 scipy L-BFGS，Osmo Nano 的 ±20 ms 窄窗 17.5 分钟，HERO10 全窗 69.7 分钟。新加的边界守卫只管最后的互相关兜底：主搜索里 `offset_method=1` 的同款规则是个死规则（扫的是 ±search_size/2，判的却是 `>= search_size*0.9`），审查用合成平移片复现了它把窗口第一个格点 −250 ms 直接存成同步偏移——上游 `visual_features.rs:138` 一模一样，属忠实移植，没动。另有一处读代码看出来的隐患、没实测：回退互相关对的是原始陀螺（`_gyro_angular_velocity`），而稳定消费的是姿态流，两路在这份文件上差 7.6 ms——就算它搜"对"了，套到姿态流上也偏半帧。
+3. `--stdout-progress` 的 fraction 小 1000 倍：`info["duration"]` 是 ms，被当秒用了，30 帧的片子最大只到 0.001。
+4. `gyro_export.py` 的帧索引对预卷负时间戳会从表尾取值，同一类下界问题，没接 `sample_frame_index`。
+5. `_parse_gopro` 的 docstring 说上游直接拿 CORI\*IORI 做稳定，不对——上游对 GoPro 会过一层 `QuaternionConverter`（本仓库实现了、没接线）。实测在这段素材上转换后的输出与陀螺相关 0.983、直接用是 0.999，差别在一个每样本 0.005 的慢速修正（60 Hz 下约 3 s 时间常数），先不处理。
+6. 日志里 `IMU duration 23089.7 is different than video duration (23089.7)` 这种警告是上游同款（阈值 0.01 ms），数值相等时也打，容易让人误会。
 
 
 
