@@ -14,7 +14,7 @@ import math
 from typing import Any
 
 from pygyroflow.keyframes import KeyframeManager, KeyframeType
-from pygyroflow.smoothing.base import SmoothingAlgorithm
+from pygyroflow.smoothing.base import SmoothingAlgorithm, sample_frame_index
 from pygyroflow.smoothing.trim import get_trimmed_quats
 from pygyroflow.types.quaternion import Quat64
 from pygyroflow.types.time_types import TimeQuat
@@ -143,11 +143,12 @@ class PlainSmoothing(SmoothingAlgorithm):
 
         for ts in trimmed:
             scale = 1.0
-            frame = int(round(ts / 1000.0 * scaled_fps))
-            # Indexed by frame, like upstream's Vec::get(frame). Using
-            # `in` here tested list *membership*, so the per-frame limit
-            # was only ever applied by accident.
-            if frame < len(fov_limit_per_frame):
+            frame = sample_frame_index(ts, scaled_fps)
+            # Indexed by frame, like upstream's Vec::get(frame): a negative
+            # frame (preroll) or one past the end finds nothing. Using `in`
+            # here tested list *membership*, so the per-frame limit was only
+            # ever applied by accident.
+            if 0 <= frame < len(fov_limit_per_frame):
                 scale *= fov_limit_per_frame[frame]
             scalers[ts] = scale
 

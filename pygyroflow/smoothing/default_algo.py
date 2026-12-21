@@ -25,7 +25,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from pygyroflow.keyframes import KeyframeManager, KeyframeType
-from pygyroflow.smoothing.base import SmoothingAlgorithm
+from pygyroflow.smoothing.base import SmoothingAlgorithm, sample_frame_index
 from pygyroflow.smoothing.trim import get_trimmed_quats
 from pygyroflow.types.quaternion import Quat64
 from pygyroflow.types.time_types import TimeQuat
@@ -431,22 +431,22 @@ class DefaultAlgo(SmoothingAlgorithm):
             sr = smoothness_roll_per_ts.get(ts, self.smoothness_roll)
             s = smoothness_per_ts.get(ts, self.smoothness)
 
-            # Upstream uses `(ts_ms * fps / 1000).round()`; truncating
-            # picks the neighbouring frame for any fractional value.
-            frame = int(round(ts / 1000.0 * scaled_fps))
+            # round(ts_ms * fps / 1000) on the µs key — see sample_frame_index.
+            frame = sample_frame_index(ts, scaled_fps)
             if len(camera_diagonal_fovs) == 1:
                 fov_ratio = camera_diagonal_fovs[0] / FOV_REFERENCE
             else:
                 fov_ratio = (
                     camera_diagonal_fovs[frame] / FOV_REFERENCE
-                    if frame < len(camera_diagonal_fovs)
+                    if 0 <= frame < len(camera_diagonal_fovs)
                     else 1.0
                 )
 
-            # Indexed by frame, like upstream's Vec::get(frame). Using
-            # `in` here tested list *membership*, so the per-frame limit
-            # was only ever applied by accident.
-            if frame < len(fov_limit_per_frame):
+            # Indexed by frame, like upstream's Vec::get(frame): a negative
+            # frame (preroll) or one past the end finds nothing. Using `in`
+            # here tested list *membership*, so the per-frame limit was only
+            # ever applied by accident.
+            if 0 <= frame < len(fov_limit_per_frame):
                 fov_ratio *= fov_limit_per_frame[frame]
 
             max_vel = [MAX_VELOCITY, MAX_VELOCITY, MAX_VELOCITY]

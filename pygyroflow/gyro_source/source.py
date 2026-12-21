@@ -141,25 +141,25 @@ class GyroSource:
         self.file_metadata = telemetry
 
         if has_quats:
-            # The parser emits MICROSECOND keys (ts_us = q_ts_ms * 1000);
-            # the internal gyro timeline is milliseconds. Convert here —
-            # the duration block below already divides by 1000, and leaving
-            # the keys in µs made every downstream frame index 1000x too
-            # large (IndexError in default_algo once the max-zoom per-frame
-            # limit list became non-empty; negative pre-roll timestamps
-            # passed the `frame < len` guard as negative indices).
-            self.quaternions = {
-                ts / 1000.0: q for ts, q in telemetry.quaternions.items()
-            }
+            # The quaternion timeline is MICROSECONDS, end to end: the
+            # parser's keys go in untouched, exactly as upstream's TimeQuat
+            # (BTreeMap<i64> µs) does. Every reader is written against that —
+            # get_quat_at_timestamp looks up round(t_ms * 1000), the
+            # integrators key their output int(t_ms * 1000), frame_transform
+            # casts the keys to int64, and a project file restores its
+            # quaternion blob in µs right beside this stream. (Storing ms
+            # here once made every lookup past last_key_us / 1000 — 23 ms
+            # into a 23 s clip — clamp to the clip's final orientation: a
+            # constant rotation instead of stabilization.)
+            self.quaternions = dict(telemetry.quaternions)
             self.integration_method = 0
 
-            # Recalculate duration from quaternion timestamps (keys are
-            # already in ms after the conversion above).
+            # Recalculate duration from quaternion timestamps
             ts_keys = sorted(self.quaternions.keys())
             if ts_keys:
                 n = len(ts_keys)
-                first_ts = ts_keys[0]
-                last_ts = ts_keys[-1]
+                first_ts = ts_keys[0] / 1000.0  # us -> ms
+                last_ts = ts_keys[-1] / 1000.0
                 imu_duration = (last_ts - first_ts) * ((n + 1) / n)
                 if abs(imu_duration - self.duration_ms) > 0.01:
                     log.warning(
@@ -264,12 +264,9 @@ class GyroSource:
         }
 
         if self.integration_method == 0:
-            # Use pre-integrated quaternions from file metadata
-            # (µs keys → ms, same as load_from_telemetry).
-            self.quaternions = {
-                ts / 1000.0: q
-                for ts, q in self.file_metadata.quaternions.items()
-            }
+            # Use pre-integrated quaternions from file metadata (µs keys,
+            # as loaded — see load_from_telemetry).
+            self.quaternions = dict(self.file_metadata.quaternions)
 
             # Apply low-pass filter to quaternions if enabled
             if self.imu_transforms.imu_lpf > 0.0 and self.quaternions and self.duration_ms > 0.0:
