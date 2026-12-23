@@ -166,6 +166,7 @@ python -m pygyroflow ..\GX010045.MP4 -o out.mp4 --smoothness 0.5   # 真实视�
 | 2026-10-27 | **黑盒测试套件固化（tests/test_blackbox_cli.py，10 项）** | 真素材实跑抓出的四类问题固化为 CLI 子进程级断言：µs 键崩溃（u16 渲染帧数+层级哨兵）、uint8 钳位+swscale 塌缩（同条 100 层级断言）、BT.2020 标签丢失（CLI 出文件后读 VUI）、坏输入退出码（不存在/损坏文件必须非零退出且无输出文件）。另含 CRF 单调性、ProRes pix_fmt、工程导出/加载、STMap 导出、autosync 不崩不挂。教训：dtype/>255/内部 API 状态在乱码信号上也过得去，只有「CLI 进、文件出、文件属性」层次才接得住 |
 | 2026-12-19 | **GitHub issue #1（GoPro HERO10 无防抖）：订正 10-27 的 µs→ms，四元数时间线回归 µs（`fa9e208`、`4c6c7ba`）** | 10-27 条目"内部时间线是 ms"是错的：积分器、`get_quat_at_timestamp`、frame_transform 批量查表、工程文件、上游 `TimeQuat` 全按 µs，唯一按 ms 写的是平滑器的帧索引。键改成 ms 后，HERO10 上 23 ms 之后的查表全钳到片尾（整段同一个姿态，与真值差 18°~88°）；Osmo Nano（10-27 的验收素材）最差 176°、逐帧 FOV 恒 0.985——那条"mean 44px 属设置差"就是这个 bug。IndexError 的真根因是帧索引少一个 /1000（µs 键下索引是帧号的 1000 倍，正时间戳一律越过表尾、预卷负时间戳越界），抽成 `sample_frame_index` 按上游语义修。连带：max zoom 反馈回路第一次真正生效（加了 `--max-zoom PERCENT|off` 开关，`off` 即从前的实际行为）；CLI 默认 autosync 在 HERO10 上跑 69.7 分钟后采纳了回退互相关的 +254.66 ms（偏移扫描证明最优是 0）——`--autosync` 改三态，逐帧姿态流默认跳过，回退结果落在窗口边缘即拒绝。测试 +71，详见文末 12-19 节 |
 | 2026-12-21 | **issue #1 三个小修：渲染进度 ×1000、导出预卷下界、CORI docstring** | `ffmpeg_processor` 把 `info["duration"]`（毫秒）当秒去乘 fps，帧数估值大 1000 倍，fraction 永远到不了 0.1%。影响面比 12-19 记的大：渲染队列的进度回调是原样透传的，GUI 队列进度条同样几乎不动。Hero6 真机 279 帧 `--stdout-progress` 实测修后 0.0036 → 1.0000。`gyro_export` 的帧索引对预卷负时间戳会从表尾取值，改为归第 0 帧（上游导出同款）。`_parse_gopro` 的 docstring 订正：上游对 GoPro 会过 `QuaternionConverter`，本仓库直接用 CORI\*IORI 定为有意偏差。全量 1782 passed / 6 skipped（+4） |
+| 2026-12-22 | **CI 排查：从第一次运行起就没绿过；依赖漂移四组失败，本地复现不了的两处环境差异** | 9 次运行全红，阻塞的只有 pytest，日志没读到（要 token）。干净环境装最新依赖跑 CI 最后测的提交，复现出四组互不相干的失败：ST-map EXR（`opencv-python` 5.x 没编 OpenEXR，PyAV 顶上）、wgpu 0.33 的存储缓冲上限、pytest 9.2 的 `approx` 嵌套、OpenCV 5 的 AKAZE 搬家。修完在开发环境、干净 venv（三种 GPU 状态）、Ubuntu 24.04 容器（Python 3.12）、Python 3.11 容器里全过。顺带抓出 OpenCV 写 ST-map 的 R/B 互换和编码失败异常类型的竞态，两个都修了。测试 +28，开发环境全量 1810 passed / 6 skipped。CI 是否转绿要推送后才知道，详见文末 12-22 节 |
 | 2026-10-26 | **C-09 余项 + C-16/C-17 闭环、D-16/D-24/D-29 复核** | C-09：timecode 流级回退 + keep_awake 三平台防休眠（best-effort no-op 降级），%Nd 清理终判为上游不存在；C-16：get_name/safe_filename/get_json/save_to_file（格式串测试钉住）；C-17：swapped-aspect 搜索档 + set_profile_ratings（缺失条目清空=上游无条件 get 语义）+ _insert 去重复核已有。复核改判：D-16 adjust_lens_profile 已实现（rescale_coeffs 上游死代码）、D-29 from_index 已实现。测试 +15 |
 | 2026-10-26 | **P4 区复核 + P4-6 收尾、C-12 队列五件套** | P4 逐项对照代码刷新：P4-3/4/7/8 实际已落地（台账过时），余 P4-2 外部日志（素材阻塞）；P4-6 补齐 Max zoom 接线 + 播放循环（QTimer 步进复用 seek 路径），offscreen GUI 测试 7 项。C-12 队列：并行/暂停取消/持久化/when_done/真实稳定 job 五件套 + 9 项测试；CLI `-j/-d/--watch` 到队列的路由是余下接缝（内联渲染体提取重构单独一轮） |
 | 2026-10-26 | **P2-8 高收益档落地：u32 打包上传** | u8 帧 4 通道打包 u32 字（灰度 4 像素/字 + 行补齐），shader read_input_at 加 packed 变体（INPUT_SCALAR 占位符 + 条件块，输出保持 planar f32），上传流量 3× 削减（RGB 12→4 B/px），1080² 帧 101.1→77.9 ms（-23%，lavapipe）。packed vs f32-upload 输出 array_equal 钉住（unpack 是精确整数值，两条路径解码严格相同）；灰度恒等映射 array_equal == 原帧。三个坑：占位符替换顺序（INPUT_SCALAR 含 SCALAR 子串）、kp.stride 补丁序列化后恢复 + upload 用已序列化 bytes（否则恢复后的 stride 传上 GPU）、块剥离要剥"不用的那个"（第一次写反，identity 测试 diff 255 当场抓住）。u16/f32 输入仍走 f32 上传（u16 打包 2× 收益留作后续） | |
@@ -539,6 +540,67 @@ DJI Osmo Nano（10-27 的验收素材）同一探针：HEAD 最差 176°、逐�
 4. `gyro_export.py` 的帧索引对预卷负时间戳会从表尾取值，同一类下界问题，没接 `sample_frame_index`。**已修（12-21）**：预卷样本归第 0 帧，与上游导出一致（上游的导出用的是逐样本递增的帧计数器，不是 `frame_at_timestamp`，所以这里没有改用那个辅助函数，只补了下界）。
 5. `_parse_gopro` 的 docstring 说上游直接拿 CORI\*IORI 做稳定，不对——上游对 GoPro 会过一层 `QuaternionConverter`（本仓库实现了、没接线）。实测在这段素材上转换后的输出与陀螺相关 0.983、直接用是 0.999，差别在一个每样本 0.005 的慢速修正（60 Hz 下约 3 s 时间常数）。**docstring 已订正（12-21）**，并把"不接转换器"写成有意偏差。
 6. 日志里 `IMU duration 23089.7 is different than video duration (23089.7)` 这种警告是上游同款（阈值 0.01 ms），数值相等时也打，容易让人误会。
+
+## 2026-12-22 CI 排查：从第一次运行起就是红的
+
+12-21 推送之后收到失败通知，才第一次去看 CI。公开 API 列出的运行历史一共 9 次，从 08-17 工作流上线到 12-21，没有一次绿的。所以不是那次推送弄坏的，它从来没通过过。
+
+**日志没读到**，下面的根因是从复现里找的。未登录调日志接口返回 `Must have admin rights to Repository.`，网页版写的是 "Sign in to view logs"。`~/.evn/key.txt` 里 GitHub 那一行是邮箱加账号口令，API 只认 token；这台机器到 github.com 的 443 又不通（只有 api.github.com 通），拿浏览器登录同样走不了。不登录能拿到的是每个步骤的起止时间、结论，以及 annotation 里的退出码，用到的就这些：
+
+- 阻塞的只有 pytest。ruff 和 mypy 两步是 `continue-on-error`，annotate 了错误也记 success。
+- 18 个 job 的 pytest 退出码全是 1：测试跑起来并有失败，不是 2（收集错误），也不是段错误。
+- pytest 步骤的耗时，08-17 到 09-16 的六次是 8–14 秒（那会儿整套才 181–232 个测试函数），之后三次 105–250 秒。
+
+**复现**。工作流每次 `pip install -e ".[dev]"` 装的都是当天最新的版本，`pyproject.toml` 里只有下限；开发环境的 av、OpenCV、wgpu、pytest 各比它旧一到两个版本，所以本地全绿说明不了什么。干净 venv、最新依赖，跑 CI 最后测的那个提交 `8e8679d`：18 failed / 1760 passed。同一份代码放进 Ubuntu 24.04 容器里再跑一遍是 9 failed / 1699 passed / 76 skipped。容器比本机更接近 runner（差别见后文），差掉的 9 项是本机环境造成的假象（8 项 GPU）和仓库里没有的参考文件（1 项）。四组失败互不相干：
+
+1. **ST-map 写不出 EXR**（6 项）。`opencv-python` 5.x 的 wheel 没编 OpenEXR（`cv2.getBuildInformation()` 里是 `OpenEXR: NO`），`cv2.imwrite` 直接抛错，落进 NPZ 兜底，产物叫 `map.exr.npz`。现在 OpenCV 写不了就换 PyAV（FFmpeg 自带 `exr` 编码器）：`gbrpf32le` 三个平面，行尾按 `plane.line_size` 补齐；内存里编码走 `image2pipe`（`image2` 只认文件，给 `BytesIO` 且不指定格式得到 0 字节，还会在当前目录留下一个叫 `<none>` 的文件）。OpenCV 仍然排在前面：它的 ZIP 把 1080p 的图压到 0.2 MB，PyAV 这边只能 RLE，16.8 MB。两个写入器逐像素一致的那项测试在 OpenCV 4 上跑，OpenCV 5 上跳过。写了一半的文件会删掉再换下一个写入器，不会留着冒充新图；两个都失败时路径上原有的文件也一起删，NPZ 写在旁边。
+2. **wgpu 0.33 上 GPU 数值比对不过**。这一组在本机有两种表现：走 Vulkan 的 lavapipe（Mesa 21.2.6）时适配器上报每阶段存储缓冲上限 3，设备建得出来、管线建不出来，9 项全挂；走 OpenGL 的 llvmpipe（上限 8）和容器里（Mesa 25.2.8，上限 16）时管线建得出来，只有鱼眼那项挂，差 6/255，上限是 2。两处改动。设备按上游的写法申请 `min(6, 适配器上限)`（上游 `core/gpu/wgpu.rs`），申请到不足 6 个就在初始化时报 `GPUError`，`--gpu` 回落 CPU，而不是渲染第一帧时死在 bind group layout 上。失败原因现在进日志：`available` 原来把 `GPUError` 吞成 `False`，带 `--gpu` 的人只看得到一句 "GPU not available, using CPU fallback"。数值比对的那个模块（11 项）在 CI 上按策略跳过：容差是在 UHD 630 上量的，软件光栅器过不过不该决定 CI 红不绿。设备上限那段逻辑用假的 wgpu 模块单测（`test_gpu_device_limits.py`，12 项）。
+3. **`pytest.approx` 不收嵌套了**（2 项，容器里 1 项）。pytest 9.2 对"字典的值是元组""列表的元素是元组"直接 `TypeError`。改成逐项比较，断言的东西没变。
+4. **`cv2.AKAZE_create` 没了**（1 项）。OpenCV 5 把 AKAZE 挪进 `xfeatures2d`，只有 contrib wheel 有，`opencv-python` 5.x 里干脆没有；按 4.x 的名字调下去，得到的是绑定层抛的裸 `AttributeError`。抽了 `_akaze_create`：先找 4.x 的名字，再找 `xfeatures2d`，都没有就抛 `AKAZEUnavailable`——`ImportError` 的子类，让调用方分得清"环境里没这个功能"和"import 坏了"。smoke 测试只对这个异常 skip 并带上原因，别的 `ImportError` 照样失败（第一版写的是 `except ImportError`，把检测器工厂里真坏掉的 import 也吞成了 skip，变异测试抓出来的）。
+
+**顺带抓到的两个真 bug**。都不是 CI 红的原因，是动这段代码时撞见的。
+
+- OpenCV 那条路写出来的 ST-map 是错的。`cv2.imwrite` 把三通道数组当 BGR，x 图进了蓝通道、红通道恒 0——Nuke、AE 那边拿到的是一张把每个像素都映射到左边缘的图。之前的测试只看文件是不是一张能读回来的图。`_write_png16` 是同一个写法（实测 R=0），**没修**，不在这次范围里。
+- 编码器中途失败时抛什么异常，取决于时序。多数时候先看到失败的是解码线程——它卡在满的队列上，收手并交出结束标记，主循环正常走完，抛 `VideoIOError`。稳定步骤比编码器的失败慢的时候（每帧 50 ms 就够），先看到失败的是主循环自己，在往编码队列交接下一帧的那一刻，它把编码线程的原始 `av.error.ArgumentError` 就地抛了出去。PyAV 17 和 19 上都是这样，跟版本无关。现在两条路都等线程收尾后抛 `VideoIOError`。
+
+**本地复现不了的两处差异**，各补了一套验证。
+
+- 没有 GPU。只把 `VK_ICD_FILENAMES` 指向空文件不算数，wgpu 0.33 会退到 OpenGL 的 llvmpipe；再加 `__EGL_VENDOR_LIBRARY_FILENAMES` 指向空文件，才是一个适配器都没有。
+- 本机装不到 CI 的包。这台机器是 Ubuntu 20.04、glibc 2.31，PySide6 ≥ 6.10 的 wheel 是 manylinux_2_34，pip 静默降到 6.9.3，CI 装的是 6.12.1。拿 `ubuntu:24.04` 容器装系统 Python 3.12 跑；3.11 那一档拿 `python:3.11-slim`，它解析出来的 av 是 18.1.1（19.x 要 Python ≥ 3.12）、numpy 2.4.6，和 3.12 又不一样。容器里把 GL 库装上之后 wgpu 就找到了 llvmpipe。runner 镜像也带 GL 库——CI 的收集没挂，说明 `import cv2` 过得了——所以 CI 上 GPU 那组测试多半是跑了的，不是跳过的。
+
+**验证**（修后的工作树）：
+
+| 环境 | 结果 |
+|------|------|
+| 开发环境（av 17.0.1 / OpenCV 4.13 / wgpu 0.31 / pytest 9.0.3），lavapipe | 1810 passed / 6 skipped |
+| 干净 venv，Python 3.12.13，最新依赖。三次：原样；CI 式（headless、`GITHUB_ACTIONS=true`、UTC、C.UTF-8、GL llvmpipe）；一个适配器都没有 | 各 1797 passed / 19 skipped |
+| 容器 Ubuntu 24.04，Python 3.12.3，最新依赖（PySide6 6.12.1），非 root 用户 + runner 的目录布局，headless，带 ffmpeg 命令行 | 1727 passed / 89 skipped |
+| 容器 Debian 13，Python 3.11.18，av 18.1.1 / numpy 2.4.6，PySide6 6.12.1，headless | 1717 passed / 99 skipped；装上 ffmpeg 命令行后跳过里的那 10 项所在的两个文件 64 项全过 |
+
+容器里多出来的跳过是找不到本机 `/home/ft/workspace/testvideos` 下的素材和参考导出，CI 上同样没有。ruff：改动文件的 36 条存量 findings 与 HEAD 逐条相同，3 个新测试文件 0 条。mypy（`git archive` 导出后跑）：271 → 271，少一条 `cv2.AKAZE_create` 的 attr-defined，多一条 `exporter.py` 里 `av` 的 import-not-found，和另外几个模块同款。
+
+**改完之后自己找了一遍茬**，有结论的几条：
+
+- 两个写入器的产物交给 ffmpeg 命令行去解码——第三方读者，既不是 OpenCV 也不是 PyAV。1×1、3×5、37×23、640×479、1920×1080 五个尺寸，R = x/宽、G = 1 − y/高，逐像素最大误差 0，B 恒 0。OpenCV 4.13 的 ZIP 和 PyAV 19.1.0 的 RLE 两份文件像素相同，1080p 时 0.68 MB 对 16.9 MB。
+- AKAZE 工厂对着真实的 opencv-contrib-python 5.1 跑：`cv2.xfeatures2d.AKAZE_create` 接受同样的参数，合成图上检出 40 个特征点；对不带 contrib 的 5.1 得到 `AKAZEUnavailable`。
+- 变异：把检测器工厂换成抛普通 `ImportError` 的桩，smoke 测试必须失败而不是 skip。第一版 skip 了，收紧之后才过。
+- 编码失败：稳定步骤快/慢 × 帧重复 1/2/4 倍，6 种组合，PyAV 17 和 19 上都抛 `VideoIOError`。同一组探针打在改动前的处理器上，pytest 里 6 种组合抛的都不是 `VideoIOError`；直接跑脚本则是稳定步骤快的抛 `VideoIOError`、慢的抛裸 `av.error.ArgumentError`。走哪条路看时序，上面的时序就是追这个追出来的。稳定步骤自己抛的异常原样冒出来，不会被报成编码失败。
+- 真机 CLI：`--gpu` 跑在只给 3 个存储缓冲的适配器上，日志里是原因，279 帧走 CPU 渲完，退出码 0。
+- 第一个写入器留下 300 KB 垃圾后死掉，兜底写出来的是完整的 731 字节 EXR，没有残留。
+
+**没确认的**：
+
+- CI 实际红在哪几项。能复现的是上面 9 项，全在这次改动里；CI 上有没有别的，要推送之后看，或者拿到日志。
+- GPU 上限那处修复没在真硬件上验证，本机只有软件光栅器。真机上限远大于 6，走的还是原来那条路，但这是推的，不是测的。
+- `ubuntu-latest` 按 GitHub 的通告 10 月起换成了 Ubuntu 26.04，容器用的是 24.04。pip 装到的包相同，系统库的差异没法在这里验证。
+
+**遗留**（这次没动）：
+
+1. PyAV 19 把 `VideoStream.width/height/pix_fmt` 等 setter 标成弃用。新依赖下全量一遍 1172 条警告、104 处，库代码里 14 处（`ffmpeg_processor.py` 10、`manager.py` 3、`calibrator.py` 1），其余在测试里。PyAV 一删就是下一回 CI 事故。
+2. `PytestRemovedIn10Warning`：类作用域的 fixture 定义成了实例方法（`test_golden.py`、`test_rust_golden.py` 各两个，`test_project.py` 一个，`test_file_metadata_cbor.py` 两个），pytest 10 起报错。
+3. `_write_png16` 的 R/B 互换。
+4. GPU 数值比对在 CI 上按策略跳过之后，GPU 路径的回归只有本机真机（UHD 630）抓得到。要 CI 也抓，得给 runner 配 GPU，或者给软件光栅器单放一档容差。
+5. 工作流本身没动（改 CI 配置要先问）。ruff、mypy 基线不阻塞就先这样；值得加的一行是把 pytest 的失败摘要写进 `$GITHUB_STEP_SUMMARY`，不登录也能看到红在哪。
 
 
 

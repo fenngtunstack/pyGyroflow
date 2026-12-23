@@ -33,6 +33,86 @@ from pygyroflow.stabilization.distortion_models import from_name as _dm_from_nam
 logger = logging.getLogger(__name__)
 
 
+def _remove_quietly(path: str) -> None:
+    """Best-effort ``os.remove``; a file that is not there is fine too."""
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+# What to ask the exr encoder for, best first. The PyAV wheels' FFmpeg takes
+# ``none`` and ``rle`` for this codec (the others need libraries it is not
+# built with); RLE is lossless and takes a third off a 1080p map (24.9 MB →
+# 16.8 MB). An encoder that rejects the option is opened without it.
+_EXR_ENCODER_OPTIONS: tuple[dict | None, ...] = (
+    {"compression": "rle"},
+    None,
+)
+
+
+def _mux_exr(
+    container, exr_img: NDArray[np.float32], options: dict | None = None
+) -> None:
+    """Encode one ST-map image into an open PyAV container as an EXR frame.
+
+    ``gbrpf32le`` is three planes in G, B, R order. A plane row is padded
+    up to ``plane.line_size``, so each plane is handed over as its own padded
+    buffer rather than one packed image.
+    """
+    import av
+
+    h, w = exr_img.shape[:2]
+    stream = container.add_stream("exr", rate=1, options=options)
+    # Through the codec context: PyAV 19 deprecates the VideoStream.width
+    # & co. setters that forward to exactly these.
+    context = stream.codec_context
+    context.width, context.height, context.pix_fmt = w, h, "gbrpf32le"
+
+    frame = av.VideoFrame(w, h, "gbrpf32le")
+    for plane, data in zip(
+        frame.planes, (exr_img[:, :, 1], exr_img[:, :, 2], exr_img[:, :, 0])
+    ):
+        padded = np.zeros((h, plane.line_size // 4), dtype="<f4")
+        padded[:, :w] = data
+        plane.update(padded.tobytes())
+    frame.pts = 0
+
+    for packet in stream.encode(frame):
+        container.mux(packet)
+    for packet in stream.encode():
+        container.mux(packet)
+
+
+def _bgr_for_opencv(exr_img: NDArray[np.float32]) -> NDArray[np.float32]:
+    """The ST-map image the way OpenCV's ``imwrite`` needs it.
+
+    OpenCV takes a 3-channel array as B, G, R: channel 0 goes to the file's
+    *blue*. The ST-map image is built in R, G, B order (the file convention),
+    so handing it over as is put the x map in blue and left red at zero — a
+    file with the right size that mapped every pixel to the left edge.
+    """
+    return np.ascontiguousarray(exr_img[:, :, ::-1])
+
+
+def _with_opencv_exr(call):
+    """Run *call* with OpenCV's EXR codec enabled.
+
+    OpenCV hides the codec behind ``OPENCV_IO_ENABLE_OPENEXR`` (a
+    security-motivated default-off). The flag is set just for the call and
+    whatever was there before is put back.
+    """
+    old_val = os.environ.get("OPENCV_IO_ENABLE_OPENEXR")
+    os.environ["OPENCV_IO_ENABLE_OPENEXR"] = "1"
+    try:
+        return call()
+    finally:
+        if old_val is not None:
+            os.environ["OPENCV_IO_ENABLE_OPENEXR"] = old_val
+        else:
+            os.environ.pop("OPENCV_IO_ENABLE_OPENEXR", None)
+
+
 class STMapFormat(str, Enum):
     """Supported output formats for the ST-Map."""
     EXR = "exr"
@@ -323,7 +403,7 @@ class STMapExporter:
             return STMapFormat.NPZ
 
     # ------------------------------------------------------------------ #
-    #  EXR export (via OpenCV or manual)                                   #
+    #  EXR export (OpenCV, with PyAV as the fallback)                      #
     # ------------------------------------------------------------------ #
 
     @staticmethod
@@ -347,65 +427,127 @@ class STMapExporter:
     def _write_exr(
         self, coord_map: NDArray[np.float32], path: str
     ) -> None:
-        """Write coordinate map as OpenEXR file."""
+        """Write coordinate map as an OpenEXR file.
+
+        Two writers, the same pixels from either. OpenCV goes first: where
+        its build has OpenEXR it writes ZIP, and a 1080p map comes out at
+        0.2 MB against 16.8 MB for what PyAV's encoder can do (RLE at best).
+        It is also the one that is missing: the opencv-python 5.x wheels are
+        built without OpenEXR (``OpenEXR: NO``), and OpenCV 4's writer stays
+        disabled for the rest of the process once anything in it has attempted
+        an EXR write without ``OPENCV_IO_ENABLE_OPENEXR``. PyAV's FFmpeg has
+        the ``exr`` codec regardless, so it stands in.
+        """
         exr_img = self._build_exr_image(coord_map)
 
-        # Try OpenCV with EXR env flag
-        try:
-            self._write_exr_opencv(exr_img, path)
-            return
-        except Exception as exc:
-            logger.debug("OpenCV EXR write failed: %s", exc)
+        for name, writer in (
+            ("OpenCV", self._write_exr_opencv),
+            ("PyAV", self._write_exr_pyav),
+        ):
+            try:
+                writer(exr_img, path)
+                return
+            except Exception as exc:
+                logger.debug("EXR write via %s failed: %s", name, exc)
+                # A half-written file must not pass for the map.
+                _remove_quietly(path)
 
-        # Fallback: write as NPZ with .exr extension note in metadata
+        # Last resort: an NPZ beside the name that was asked for.
         logger.warning(
-            "EXR write unavailable (OpenCV EXR disabled?). "
-            "Falling back to NPZ format at: %s",
+            "EXR write unavailable (neither OpenCV nor PyAV can encode EXR "
+            "here). Falling back to NPZ format at: %s",
             path + ".npz",
         )
         self._write_npz(coord_map, path + ".npz")
 
-    def _write_exr_opencv(
-        self, exr_img: NDArray[np.float32], path: str
-    ) -> None:
-        """Write EXR via OpenCV (requires OPENCV_IO_ENABLE_OPENEXR=1)."""
+    @staticmethod
+    def _write_exr_pyav(exr_img: NDArray[np.float32], path: str) -> None:
+        """Write EXR through PyAV (FFmpeg's ``exr`` encoder).
+
+        PyAV opens the encoder at the first encode, so an option the build
+        does not have only comes out there; the attempt is then thrown away
+        (file included) and made again without it.
+        """
+        import av
+
+        failure: Exception | None = None
+        for options in _EXR_ENCODER_OPTIONS:
+            try:
+                with av.open(path, mode="w", format="image2") as container:
+                    _mux_exr(container, exr_img, options)
+                break
+            except Exception as exc:
+                _remove_quietly(path)
+                failure = exc
+        else:
+            assert failure is not None
+            raise failure
+        logger.info("Wrote EXR ST-map: %s (%dx%d)", path, *exr_img.shape[:2])
+
+    @staticmethod
+    def _encode_exr_pyav_bytes(exr_img: NDArray[np.float32]) -> bytes:
+        """Encode EXR in memory through PyAV.
+
+        The image2 muxer names files by pattern and writes nothing to a
+        stream; its pipe variant is the one for a ``BytesIO``.
+        """
+        import io
+
+        import av
+
+        failure: Exception | None = None
+        for options in _EXR_ENCODER_OPTIONS:
+            buffer = io.BytesIO()
+            try:
+                with av.open(buffer, mode="w", format="image2pipe") as container:
+                    _mux_exr(container, exr_img, options)
+                return buffer.getvalue()
+            except Exception as exc:
+                failure = exc
+        assert failure is not None
+        raise failure
+
+    @staticmethod
+    def _write_exr_opencv(exr_img: NDArray[np.float32], path: str) -> None:
+        """Write EXR via OpenCV.
+
+        OpenCV only does this with ``OPENCV_IO_ENABLE_OPENEXR=1`` and a build
+        that has OpenEXR; see :meth:`_write_exr` for what happens otherwise.
+        """
         import cv2
 
-        # Temporarily set env var if not already set
-        old_val = os.environ.get("OPENCV_IO_ENABLE_OPENEXR")
-        os.environ["OPENCV_IO_ENABLE_OPENEXR"] = "1"
-        try:
-            success = cv2.imwrite(path, exr_img)
-            if not success:
-                raise RuntimeError("cv2.imwrite returned False for EXR")
-        finally:
-            if old_val is not None:
-                os.environ["OPENCV_IO_ENABLE_OPENEXR"] = old_val
-            else:
-                os.environ.pop("OPENCV_IO_ENABLE_OPENEXR", None)
-
+        success = _with_opencv_exr(lambda: cv2.imwrite(path, _bgr_for_opencv(exr_img)))
+        if not success:
+            raise RuntimeError("cv2.imwrite returned False for EXR")
         logger.info("Wrote EXR ST-map: %s (%dx%d)", path, *exr_img.shape[:2])
 
     def _encode_exr_bytes(
         self, coord_map: NDArray[np.float32]
     ) -> bytes:
-        """Encode EXR to bytes via OpenCV's imencode."""
-        import cv2
-
+        """Encode EXR to bytes — the same two writers as :meth:`_write_exr`."""
         exr_img = self._build_exr_image(coord_map)
 
-        old_val = os.environ.get("OPENCV_IO_ENABLE_OPENEXR")
-        os.environ["OPENCV_IO_ENABLE_OPENEXR"] = "1"
-        try:
-            success, buf = cv2.imencode(".exr", exr_img)
-            if not success:
-                raise RuntimeError("cv2.imencode failed for EXR")
-        finally:
-            if old_val is not None:
-                os.environ["OPENCV_IO_ENABLE_OPENEXR"] = old_val
-            else:
-                os.environ.pop("OPENCV_IO_ENABLE_OPENEXR", None)
+        for name, encoder in (
+            ("OpenCV", self._encode_exr_opencv_bytes),
+            ("PyAV", self._encode_exr_pyav_bytes),
+        ):
+            try:
+                return encoder(exr_img)
+            except Exception as exc:
+                logger.debug("EXR encoding via %s failed: %s", name, exc)
+        raise RuntimeError("Neither OpenCV nor PyAV can encode EXR here")
 
+    @staticmethod
+    def _encode_exr_opencv_bytes(exr_img: NDArray[np.float32]) -> bytes:
+        """Encode EXR to bytes via OpenCV's ``imencode``."""
+        import cv2
+
+        def encode():
+            return cv2.imencode(".exr", _bgr_for_opencv(exr_img))
+
+        success, buf = _with_opencv_exr(encode)
+        if not success:
+            raise RuntimeError("cv2.imencode failed for EXR")
         return buf.tobytes()
 
     # ------------------------------------------------------------------ #

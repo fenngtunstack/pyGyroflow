@@ -37,11 +37,43 @@ _LOWES_RATIO = 0.5
 _MIN_MATCHES = 10
 
 
+class AKAZEUnavailable(ImportError):
+    """This OpenCV build cannot provide AKAZE.
+
+    An ``ImportError``, because that is what it is: a feature missing from
+    the environment. A class of its own so a caller can tell it from a
+    broken import — only the latter means something in here is wrong.
+    """
+
+
+def _akaze_create(**kwargs):
+    """``AKAZE_create``, wherever this OpenCV build keeps it.
+
+    OpenCV 4: ``cv2.AKAZE_create``. OpenCV 5 moved AKAZE into
+    ``xfeatures2d``, which only the contrib wheel ships; the plain
+    ``opencv-python`` 5.x wheel has none at all. Calling the 4.x name
+    regardless surfaced as a bare ``AttributeError`` from inside the
+    bindings, which said nothing about what to do about it.
+    """
+    factory = getattr(cv2, "AKAZE_create", None)
+    if factory is None:
+        factory = getattr(
+            getattr(cv2, "xfeatures2d", None), "AKAZE_create", None
+        )
+    if factory is None:
+        raise AKAZEUnavailable(
+            "this OpenCV build has no AKAZE (OpenCV 5 keeps it in "
+            "xfeatures2d): install opencv-contrib-python, or pick another "
+            "optical-flow method"
+        )
+    return factory(**kwargs)
+
+
 class AKazeDetector(OpticalFlowDetector):
     """AKAZE-based optical flow detector using OpenCV."""
 
     def __init__(self, threshold: float = _THRESHOLD) -> None:
-        self._detector = cv2.AKAZE_create(
+        self._detector = _akaze_create(
             threshold=threshold, max_points=_MAX_FEATURES
         )
         self._matcher = cv2.DescriptorMatcher_create(

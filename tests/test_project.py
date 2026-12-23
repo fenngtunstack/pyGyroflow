@@ -311,9 +311,12 @@ class TestCborPayloads:
 
     def test_round_trip(self):
         quats = {i * 1000: (0.1, 0.2, 0.3, 0.9) for i in range(30)}
-        assert decode_cbor_quat_map(encode_cbor_quat_map(quats)) == pytest.approx(
-            quats, abs=1e-12
-        )
+        decoded = decode_cbor_quat_map(encode_cbor_quat_map(quats))
+        # Per key: pytest.approx takes scalars and flat number sequences
+        # only — a map of tuples is a TypeError since pytest 9.2.
+        assert decoded.keys() == quats.keys()
+        for timestamp, quat in quats.items():
+            assert decoded[timestamp] == pytest.approx(quat, abs=1e-12)
         values = [i * 0.25 for i in range(30)]
         assert decode_cbor_f64_list(encode_cbor_f64_list(values)) == pytest.approx(
             values
@@ -861,9 +864,11 @@ class TestManagerLoad:
         path.write_text(json.dumps(original))
 
         manager.load_project(str(path))
-        assert manager.params.trim_ranges == pytest.approx(
-            [(0.0, (34001.0 - 5000.0) / 34001.0)]
-        )
+        # Unpacked first: pytest.approx compares a flat number sequence, not
+        # a list of tuples (a TypeError since pytest 9.2).
+        [(start, end)] = manager.params.trim_ranges
+        assert start == pytest.approx(0.0)
+        assert end == pytest.approx((34001.0 - 5000.0) / 34001.0)
 
     def test_unknown_smoothing_method_is_ignored(self, manager, tmp_path):
         """A method from a newer Gyroflow must not raise."""

@@ -14,7 +14,8 @@ verified on an Intel UHD 630 (Vulkan):
      (interpolation / channel counts / flags) actually bind.
 
 With a real adapter the identity transform is BIT-EXACT vs cpu_undistort.
-On machines without any adapter the test skips.
+On machines without a usable adapter the test skips; on CI it is skipped
+by policy (see ``_gpu_unavailable_reason``).
 """
 
 from __future__ import annotations
@@ -28,15 +29,34 @@ from pygyroflow.stabilization.cpu_undistort import CPU_TO_UPSTREAM_INTERPOLATION
 from pygyroflow.stabilization.distortion_models import from_name as dm_from_name
 
 
-def _real_gpu_available() -> bool:
-    """True if a hardware wgpu adapter can be requested."""
+def _gpu_unavailable_reason() -> str | None:
+    """Why the GPU comparisons cannot run here; ``None`` when they can.
+
+    They compare GPU output against the CPU path with tolerances measured on
+    real adapters (an Intel UHD 630 over Vulkan; bit-exact on the identity
+    transform). A software rasterizer is a different proposition: on this
+    machine's llvmpipe, reached through wgpu 0.33's OpenGL backend, the
+    fisheye comparison is off by 6/255 against a limit of 2. GitHub's
+    runners have no GPU, and which software adapters, if any, their image
+    exposes to wgpu is not something these tolerances should rest on: the
+    ``ubuntu-latest`` image changes under a repository (GitHub announced its
+    move to Ubuntu 26 for October 2026). So on CI the comparisons are
+    skipped rather than left to whatever adapter the image happens to
+    expose. The device-limit logic itself is covered without a GPU, in
+    ``test_gpu_device_limits.py``.
+    """
+    import os
+
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        return "GPU comparisons need a real adapter (skipped on CI)"
     try:
         from pygyroflow.gpu import WgpuBackend
 
-        backend = WgpuBackend()  # no force_fallback: hardware only
-        return bool(backend.available)
+        if not WgpuBackend().available:
+            return "No wgpu adapter that can host the shader"
     except Exception:
-        return False
+        return "No wgpu adapter that can host the shader"
+    return None
 
 
 def _patch_kernel_params(kp, out_w: int, channels: int) -> None:
@@ -49,8 +69,8 @@ def _patch_kernel_params(kp, out_w: int, channels: int) -> None:
 
 
 pytestmark = pytest.mark.skipif(
-    not _real_gpu_available(),
-    reason="No hardware wgpu adapter available",
+    _gpu_unavailable_reason() is not None,
+    reason=_gpu_unavailable_reason() or "GPU comparisons skipped",
 )
 
 

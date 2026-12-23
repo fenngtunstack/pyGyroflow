@@ -880,7 +880,14 @@ class FfmpegProcessor(VideoProcessor):
                 failed = False
                 for _ in range(repeats):
                     if not _put_unless_failed(encode_q, processed, fail):
-                        pipeline_error = fail[0]
+                        # The encode side has recorded its failure. Just
+                        # stop; it is reported as a VideoIOError after the
+                        # workers are joined. Raising it here, raw, made the
+                        # exception type depend on timing: when the decode
+                        # thread saw the failure first, the loop ended on
+                        # _DONE and raised the VideoIOError; when a slow
+                        # stabilize step let this hand-over see it first, the
+                        # caller got av.error.ArgumentError.
                         failed = True
                         break
                 if failed:

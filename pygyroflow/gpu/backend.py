@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ctypes
 import logging
+from collections.abc import Mapping
 from typing import Optional
 
 import numpy as np
@@ -27,6 +28,40 @@ _PIPELINE_CONSTANTS_KEYS = (
     "bytes_per_pixel",
     "flags",
 )
+
+# Storage buffers per shader stage that the bind group layouts bind. Upstream
+# asks the device for exactly this many (wgpu.rs:193-196).
+_STORAGE_BUFFERS_PER_STAGE = 6
+
+# wgpu-py spells limits in kebab case, like the WebGPU spec, in the
+# ``limits`` dicts of both the adapter and the device.
+_STORAGE_BUFFERS_LIMIT = "max-storage-buffers-per-shader-stage"
+
+
+def _limit_of(limits, key: str):
+    """One limit out of a wgpu-py limits object — a dict, normally."""
+    if isinstance(limits, Mapping):
+        return limits.get(key)
+    return getattr(limits, key, None)
+
+
+def _required_limits(adapter) -> dict[str, int]:
+    """Device limits to ask the adapter for.
+
+    Upstream asks for what its layouts bind, clamped to what the adapter
+    has — ``6.min(adapter_limits.max_storage_buffers_per_shader_stage)``
+    (wgpu.rs:193-196). The clamp is not optional: asking for more than the
+    adapter offers is itself a validation error on the request.
+
+    An adapter that does not publish this limit gets the full request.
+    """
+    wanted = _STORAGE_BUFFERS_PER_STAGE
+    available = _limit_of(
+        getattr(adapter, "limits", None), _STORAGE_BUFFERS_LIMIT
+    )
+    if available is not None:
+        wanted = min(wanted, int(available))
+    return {_STORAGE_BUFFERS_LIMIT: wanted}
 
 
 class WgpuBackend:
@@ -85,7 +120,27 @@ class WgpuBackend:
             if adapter is None:
                 raise GPUError("No suitable GPU adapter found")
 
-            self._device = adapter.request_device_sync()
+            self._device = adapter.request_device_sync(
+                required_limits=_required_limits(adapter)
+            )
+
+            # The shader binds its six storage buffers per stage whatever the
+            # device was granted — it is upstream's layout. On an adapter
+            # with fewer (an old software renderer under wgpu-py 0.33 reports
+            # 3) that only comes out at the first bind group layout, i.e.
+            # mid-render; say so here instead, so `--gpu` falls back to the
+            # CPU path rather than dying on frame one.
+            granted = _limit_of(
+                getattr(self._device, "limits", None), _STORAGE_BUFFERS_LIMIT
+            )
+            if granted is not None and int(granted) < _STORAGE_BUFFERS_PER_STAGE:
+                self._device = None
+                raise GPUError(
+                    f"GPU adapter allows {granted} storage buffer(s) per "
+                    f"shader stage; the undistort shader binds "
+                    f"{_STORAGE_BUFFERS_PER_STAGE}"
+                )
+
             self._queue = self._device.queue
             self._initialized = True
             self._available = True
@@ -107,8 +162,11 @@ class WgpuBackend:
         if self._available is None:
             try:
                 self._ensure_initialized()
-            except GPUError:
-                pass
+            except GPUError as exc:
+                # The caller only learns False from here; the reason — no
+                # adapter, too small an adapter, wgpu missing — goes to the
+                # log, or `--gpu` falls back to the CPU without a word why.
+                log.info("wgpu device not available: %s", exc)
         return self._available is True
 
     # ------------------------------------------------------------------

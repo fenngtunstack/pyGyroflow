@@ -1,5 +1,7 @@
 """Tests for FfmpegProcessor import, initialization and encoder handling."""
 
+import time
+
 import numpy as np
 import pytest
 
@@ -100,16 +102,20 @@ class TestEncoderFailureSurfaces:
     the CLI logged "Done: <path>" and exited 0 with no file on disk.
     """
 
-    def test_encoder_open_failure_raises(self, tmp_path, monkeypatch):
-        src = tmp_path / "in.mp4"
-        _write_source(src)
-        out = tmp_path / "out.mp4"
-
+    @staticmethod
+    def _broken_encoder(monkeypatch):
         # xyz12le is rejected by libx264 with the same avcodec_open2 EINVAL
         # that the ProRes pix_fmt bug produced.
         from pygyroflow.rendering import ffmpeg_processor as mod
 
         monkeypatch.setitem(mod._PIX_FMT_MAP, "libx264", "xyz12le")
+
+    def test_encoder_open_failure_raises(self, tmp_path, monkeypatch):
+        src = tmp_path / "in.mp4"
+        _write_source(src)
+        out = tmp_path / "out.mp4"
+
+        self._broken_encoder(monkeypatch)
 
         proc = FfmpegProcessor()
         proc.open_input(str(src))
@@ -117,6 +123,38 @@ class TestEncoderFailureSurfaces:
         with pytest.raises(VideoIOError, match="libx264"):
             proc.process_frames(lambda img, ts, idx: img)
         proc.close()
+
+    def test_encoder_failure_noticed_mid_stream_is_still_a_videoioerror(
+        self, tmp_path, monkeypatch
+    ):
+        """The main loop can learn of the encoder's failure two ways.
+
+        Usually the decode thread sees it first: it is the one parked on a
+        full queue, it aborts and hands over ``_DONE``, and the main loop
+        ends normally to report ``VideoIOError``. When the stabilize step is
+        slower than the encoder's failure, the main loop is the first to hit
+        the failure list — at the next hand-over — and that path re-raised
+        the encoder thread's raw ``av.error.ArgumentError``. Both must
+        surface as ``VideoIOError``. A slow stabilize step pins the second
+        path down (traced on PyAV 17 and 19 alike).
+        """
+        src = tmp_path / "in.mp4"
+        _write_source(src)
+        out = tmp_path / "out.mp4"
+
+        self._broken_encoder(monkeypatch)
+
+        def slow_stabilize(img, timestamp_ms, index):
+            time.sleep(0.05)  # long after the encoder thread has given up
+            return img
+
+        proc = FfmpegProcessor()
+        proc.open_input(str(src))
+        proc.create_output(str(out), 64, 48, 30.0, codec="H.264/AVC")
+        with pytest.raises(VideoIOError, match="libx264"):
+            proc.process_frames(slow_stabilize)
+        proc.close()
+        assert not out.exists() or out.stat().st_size == 0
 
     def test_failure_does_not_hang_on_a_full_encode_queue(self, tmp_path, monkeypatch):
         """The producer must stop, not block forever on the bounded queue."""
@@ -132,7 +170,7 @@ class TestEncoderFailureSurfaces:
         proc = FfmpegProcessor()
         proc.open_input(str(src))
         proc.create_output(str(out), 64, 48, 30.0, codec="H.264/AVC")
-        with pytest.raises(VideoIOError):
+        with pytest.raises(VideoIOError, match="libx264"):
             proc.process_frames(lambda img, ts, idx: img)
         proc.close()
 

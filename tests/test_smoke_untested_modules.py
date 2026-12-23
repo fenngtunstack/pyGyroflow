@@ -35,9 +35,24 @@ class TestSynchronizationSmoke:
 
     def test_detector_creation(self):
         from pygyroflow.synchronization import create_detector, OF_METHOD_MAP
+        from pygyroflow.synchronization.optical_flow.akaze import (
+            AKAZEUnavailable,
+        )
+        unavailable = []
         for name in OF_METHOD_MAP:
-            det = create_detector(name)
-            assert det is not None
+            try:
+                assert create_detector(name) is not None
+            except AKAZEUnavailable as exc:
+                # A method this OpenCV build cannot provide — AKAZE on the
+                # opencv-python 5.x wheel. Only that: any other ImportError
+                # is a broken import and must fail here, which is what this
+                # smoke test exists for.
+                unavailable.append(f"{name}: {exc}")
+        if unavailable:
+            pytest.skip(
+                "optical-flow method(s) unavailable with this OpenCV: "
+                + "; ".join(unavailable)
+            )
 
 
 # ---------------------------------------------------------------------------
