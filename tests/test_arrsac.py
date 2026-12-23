@@ -61,16 +61,23 @@ class TestTheEightPointEstimator:
     def test_the_correct_pose_has_tiny_residuals(self):
         """The residual discriminates: the correct pose sits ~1e-12, the
         opposite-translation one ~2.0 — the SPRT thresholds (1e-10) are
-        calibrated for exactly this scale."""
+        calibrated for exactly this scale.
+
+        Selected by residual, not by rotation angle: the correct rotation
+        and its opposite-translation twin can both come out of the
+        decomposition, and which of the two is closer to ``r_true`` is a
+        rounding tie that the BLAS kernel decides."""
         rays_a, rays_b, r_true = _scene()
         est = EightPointEstimator()
         models = est.estimate(list(range(8)), rays_a, rays_b)
-        best = min(models, key=lambda m: _angle_between(m.rotation, r_true))
-        worst = max(models, key=lambda m: _angle_between(m.rotation, r_true))
-        resids = est.residuals_batch(best, rays_a[:30], rays_b[:30])
-        bad = est.residuals_batch(worst, rays_a[:30], rays_b[:30])
-        assert resids.max() < 1e-9
-        assert bad.min() > 0.5
+        resids = [est.residuals_batch(m, rays_a[:30], rays_b[:30]) for m in models]
+        tiny = [m for m, r in zip(models, resids) if r.max() < 1e-9]
+        assert len(tiny) == 1
+        assert _angle_between(tiny[0].rotation, r_true) < 1e-3
+        for m, r in zip(models, resids):
+            if m is tiny[0]:
+                continue
+            assert r.min() > 0.5
 
     def test_batch_and_scalar_residuals_agree(self):
         rays_a, rays_b, _ = _scene()
@@ -112,16 +119,27 @@ class TestArrsac:
         assert arrsac.model(EightPointEstimator(), rays_a, rays_a) is None
 
     def test_identical_rays_do_not_crash(self):
-        """Identical a/b rays: the two triangulation constraints coincide,
-        every pose fits exactly (residual ~0 along the shared ray), so
-        ARRSAC returns some model with all inliers — degenerate but
-        well-defined behaviour, not a failure."""
-        rays = np.tile([0.1, 0.2, 1.0], (60, 1))
+        """Identical a/b rays carry no epipolar geometry: every row of the
+        constraint matrix is the same, so the essential matrix — and with
+        it the four candidate poses — is whatever null-space vector the
+        eigensolver happens to pick. The well-defined part is that the
+        search terminates with no model or a finite one, not a crash.
+
+        Unit rays, as the API takes them (``estimate_rotation`` normalises
+        before calling): the residual ``1 - a·bearing`` stays in [0, 2]
+        only for unit rays; the raw ``[0.1, 0.2, 1.0]`` vector lets the dot
+        product exceed 1 and come out negative, which is how this test used
+        to pass on one BLAS kernel and fail on another."""
+        ray = np.array([0.1, 0.2, 1.0])
+        ray /= np.linalg.norm(ray)
+        rays = np.tile(ray, (60, 1))
         arrsac = Arrsac(1e-10, np.random.default_rng(0))
         result = arrsac.model(EightPointEstimator(), rays, rays)
-        assert result is not None
-        pose, inliers = result
-        assert len(inliers) == 60
+        if result is not None:
+            pose, inliers = result
+            assert np.isfinite(pose.rotation).all()
+            assert np.isfinite(pose.translation).all()
+            assert 0 <= len(inliers) <= len(rays)
 
 
 class TestEstimatePoseArrsac:

@@ -97,6 +97,33 @@ def _synth_fisheye_pair(R_true, coeffs=FISHEYE, n=80, seed=3,
     return pix1.astype(np.float64), pix2.astype(np.float64)
 
 
+def _synth_fisheye_scene(R_true, coeffs=FISHEYE, n=80, seed=3,
+                         depth=(2.0, 8.0), translation=(0.1, -0.05, 0.02)):
+    """Like ``_synth_fisheye_pair``, but from 3-D points at varying depth.
+
+    ``_synth_fisheye_pair`` puts every point at unit depth, so the eight-point
+    constraint is nearly rank-deficient and the four candidate poses are
+    decided by rounding. Spread depths as a real scene has them; the pixels
+    still go through cv2's fisheye model at both poses.
+    """
+    rng = np.random.default_rng(seed)
+    world = np.column_stack([
+        rng.uniform(-1, 1, n), rng.uniform(-1, 1, n),
+        rng.uniform(depth[0], depth[1], n),
+    ])
+    kf = K.astype(np.float64)
+    d = np.array(coeffs[:4], dtype=np.float64).reshape(1, 4)
+
+    def project(points: np.ndarray) -> np.ndarray:
+        xy = (points[:, :2] / points[:, 2:3]).astype(np.float32)
+        return cv2.fisheye.distortPoints(
+            xy.reshape(-1, 1, 2), kf, d
+        ).reshape(-1, 2).astype(np.float64)
+
+    moved = (R_true @ world.T).T + np.asarray(translation, dtype=np.float64)
+    return project(world), project(moved)
+
+
 # ---------------------------------------------------------------------------
 # The dispatch table
 # ---------------------------------------------------------------------------
@@ -328,12 +355,14 @@ class TestMethodTwoArrsac:
 
     def test_it_recovers_a_rotation_with_a_lens(self):
         """On rays exact to the fisheye round-trip the faithful ARRSAC
-        lands on the true rotation (measured 0.07°). A strong-lens scene
-        with amplified eight-point noise is *upstream* failure territory —
-        its threshold ladder rejects and the frame gets no pose — so the
-        assertion pins the regime where the method is designed to work."""
+        lands on the true rotation. The scene is 3-D points at varying
+        depth, projected through the fisheye at both poses: a flat scene
+        (one depth) is rank-deficient for the eight-point constraint and
+        the winning pose then flips with the BLAS kernel — that is the
+        test's scene, not the method, so it is built with depth spread
+        like ``test_arrsac._scene``."""
         R_true = _rot(rx=math.radians(0.7), ry=math.radians(-0.4))
-        pix1, pix2 = _synth_fisheye_pair(R_true)
+        pix1, pix2 = _synth_fisheye_scene(R_true)
         R = pkg.estimate_rotation(
             pix1, pix2, K, method=2, size_wh=(W, H), params=_params(),
         )

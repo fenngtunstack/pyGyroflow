@@ -2,7 +2,8 @@
 
 Exercises the seams that used to be dead: the Max-zoom spinbox reaching
 manager.set_max_zoom, and the play button driving the preview timer.
-Requires PySide6; skipped when it is not installed.
+Requires PySide6; skipped when it is not installed or its Qt libraries
+cannot be loaded (the CI runner has no libEGL.so.1, which QtWidgets links).
 """
 
 from __future__ import annotations
@@ -16,6 +17,15 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt  # noqa: E402
 
+try:
+    # PySide6 itself imports without its Qt libraries; QtWidgets loads them
+    # and raises ImportError when libEGL.so.1 is missing (GitHub's runner).
+    # Probe the module the fixtures need, so such an environment skips the
+    # file instead of erroring in every test's setup.
+    from pygyroflow.gui.main_window import MainWindow  # noqa: E402
+except ImportError as exc:
+    pytest.skip(f"PySide6 cannot be used here: {exc}", allow_module_level=True)
+
 
 @pytest.fixture(scope="module")
 def qapp():
@@ -23,16 +33,12 @@ def qapp():
     # setlocale(LC_ALL, "") and the system locale then breaks libav number
     # formatting for every test file that runs afterwards (audio encodes
     # fail with a UnicodeDecodeError masking the real error).
-    from pygyroflow.gui.main_window import MainWindow
-
     app = MainWindow.create_app()
     yield app
 
 
 @pytest.fixture()
 def window(qapp):
-    from pygyroflow.gui.main_window import MainWindow
-
     w = MainWindow()
     yield w
     w._playback_timer.stop()

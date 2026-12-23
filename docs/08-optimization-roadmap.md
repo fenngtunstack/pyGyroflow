@@ -573,9 +573,10 @@ DJI Osmo Nano（10-27 的验收素材）同一探针：HEAD 最差 176°、逐�
 | 环境 | 结果 |
 |------|------|
 | 开发环境（av 17.0.1 / OpenCV 4.13 / wgpu 0.31 / pytest 9.0.3），lavapipe | 1810 passed / 6 skipped |
-| 干净 venv，Python 3.12.13，最新依赖。三次：原样；CI 式（headless、`GITHUB_ACTIONS=true`、UTC、C.UTF-8、GL llvmpipe）；一个适配器都没有 | 各 1797 passed / 19 skipped |
+| 干净 venv，Python 3.12.13，最新依赖。原样、`OPENBLAS_CORETYPE=Prescott`（复现 CI 的核） | 各 1797 passed / 19 skipped |
 | 容器 Ubuntu 24.04，Python 3.12.3，最新依赖（PySide6 6.12.1），非 root 用户 + runner 的目录布局，headless，带 ffmpeg 命令行 | 1727 passed / 89 skipped |
-| 容器 Debian 13，Python 3.11.18，av 18.1.1 / numpy 2.4.6，PySide6 6.12.1，headless | 1717 passed / 99 skipped；装上 ffmpeg 命令行后跳过里的那 10 项所在的两个文件 64 项全过 |
+| 容器 Debian 13，Python 3.11.18，av 18.1.1 / numpy 2.4.6，PySide6 6.12.1，headless，带 ffmpeg 命令行 | 1727 passed / 89 skipped |
+| 容器 Ubuntu 26.04，系统 Python 3.14.4，最新依赖（av 19.1.0 / numpy 2.5.5 / PySide6 6.12.1），headless，带 ffmpeg 8.0.1（就是 runner 镜像） | 1727 passed / 89 skipped |
 
 容器里多出来的跳过是找不到本机 `/home/ft/workspace/testvideos` 下的素材和参考导出，CI 上同样没有。ruff：改动文件的 36 条存量 findings 与 HEAD 逐条相同，3 个新测试文件 0 条。mypy（`git archive` 导出后跑）：271 → 271，少一条 `cv2.AKAZE_create` 的 attr-defined，多一条 `exporter.py` 里 `av` 的 import-not-found，和另外几个模块同款。
 
@@ -588,11 +589,22 @@ DJI Osmo Nano（10-27 的验收素材）同一探针：HEAD 最差 176°、逐�
 - 真机 CLI：`--gpu` 跑在只给 3 个存储缓冲的适配器上，日志里是原因，279 帧走 CPU 渲完，退出码 0。
 - 第一个写入器留下 300 KB 垃圾后死掉，兜底写出来的是完整的 731 字节 EXR，没有残留。
 
+**第一次推送后的结果（12-23）**。`334ddbf` 推上去，CI 第 10 次运行，两个 job 还是红：2 failed / 7 errors。上一次是 8 failed（3.12）/ 10 failed（3.11）+ 7 errors——修掉的四组确实都没了，但这次才第一次看到日志，暴露出另外两组。
+
+- **修掉的四组确实都没了**：ST-map、AKAZE、`pytest.approx`、GUI 那 7 个 error 是另一回事。GPU 那组在 runner 上 11 项全 skip（`GITHUB_ACTIONS=true` 按策略跳），3.12 和 3.11 的退出码都是 1，不是段错误。
+- **剩下的 7 个 error 全是 `test_gui_wiring.py`**：`libEGL.so.1: cannot open shared object file`。runner 镜像（`ubuntu-26.04`，20261214.36）上有 `libgl1` 和 `libglvnd0` 的库，但没有 Mesa 的 EGL 实现，PySide6 的 QtWidgets 一导入就挂。测试开头的 `importorskip("PySide6")` 只导了顶层包（不加载 Qt 库），于是模块能收、每个 fixture 在 setup 时炸。修法是把导入的探测放到真正要用的 `MainWindow` 上，`ImportError` 就整文件 skip 并带上原因；本机、两个容器、模拟缺 `libEGL` 三种情况都验过。runner 上 `ffmpeg`/`ffprobe` 也没有（`test_container_metadata` 8 项、`test_image_sequence` 2 项照常 skip）。
+- **剩下的 2 个 failed 是 BLAS 核相关的浮点平局**，两个 job 报的数完全一样（3.035596827054846 / 3.0355968270553264），跟 10-27 那次 3.11 报的也一样——这是老问题，被前几次的 ST-map/AKAZE 失败盖住了：
+  - `test_arrsac.py::test_identical_rays_do_not_crash`：它喂的是未归一化的 `[0.1, 0.2, 1.0]`，残差 `1 − a·bearing` 可以小于 0。在 Haswell/Zen 核上恰好选出一个残差 −0.0235 的位姿，`< 1e-10` 全过；在 Prescott/Sandybridge/Nehalem 等核上四个位姿的残差都是正的 0.1–2，ARRSAC 返回 None。按 API 约定喂单位向量，任何核上都返回 None（同一组射线不存在满足对极约束的模型）；改成断言"不崩、返回 None 或有限的位姿"。
+  - `test_pose_dispatch.py::test_it_recovers_a_rotation_with_a_lens`：`_synth_fisheye_pair` 把所有点放在单位深度（纯旋转加很小平移），八点约束近乎秩亏，四个候选位姿的优劣由舍入决定，1e-10 那一档在一个核上过、在另一个核上落到 1e-8 并选了错的符号（3° 误差）。新加 `_synth_fisheye_scene`，点按深度 2–8 分布（和 `test_arrsac._scene` 一样），8 个 BLAS 核上都是 0.00006°。
+  - 顺带发现同文件的 `test_the_correct_pose_has_tiny_residuals` 也看核：它按"与真值的角度"挑最佳/最差，但正确的旋转和反号平移的那一个有时互换，也是 1e-16 级平局。改成按残差选，8 个核上都过。
+  - 复现方法：`OPENBLAS_CORETYPE=Prescott python -m pytest tests/`——本机默认核（Haswell）是绿的，全量 1797 passed；换成 Prescott 就精确复现 CI 那两个失败。8 个核（Haswell/Prescott/Sandybridge/Nehalem/Bulldozer/Excavator/Zen/Sapphirerapids）上这两个文件都 33 passed。
+- 顺带把 `tests/test_gui_wiring.py` 里那条存量的 `Qt imported but unused`（F401）留着没动——它本来就在 ruff 的基线里。
+
 **没确认的**：
 
-- CI 实际红在哪几项。能复现的是上面 9 项，全在这次改动里；CI 上有没有别的，要推送之后看，或者拿到日志。
+- runner 上那 2 个 BLAS 平局修完之后是否全绿，要看下一次推送的运行结果。能对上的是：两个 job 的报错值、10-27 的 3.11 值，以及用 Prescott 核复现的数值（2.9946° 对 CI 的 3.0356°，误差不同但机理一致——不同 CPU 的核不同）。
 - GPU 上限那处修复没在真硬件上验证，本机只有软件光栅器。真机上限远大于 6，走的还是原来那条路，但这是推的，不是测的。
-- `ubuntu-latest` 按 GitHub 的通告 10 月起换成了 Ubuntu 26.04，容器用的是 24.04。pip 装到的包相同，系统库的差异没法在这里验证。
+- runner 镜像的具体包列表没核对，只从报错里确认了 `libEGL.so.1` 和 `ffmpeg` 缺失；Ubuntu 26.04 容器里装上 `libgl1` 后 wgpu 走的是 llvmpipe，与 runner 上 GPU 测试全 skip 一致（按策略跳，不依赖适配器）。
 
 **遗留**（这次没动）：
 
